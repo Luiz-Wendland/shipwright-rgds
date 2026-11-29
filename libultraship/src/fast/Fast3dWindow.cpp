@@ -208,12 +208,32 @@ bool Fast3dWindow::DrawAndRunGraphicsCommands(Gfx* commands, const std::unordere
     gui->StartDraw();
     // Setup game framebuffers to match available window space
     mInterpreter->StartFrame();
+    // Align the unified `render` scope with Interpreter::Run (the Fast3D
+    // emitter). The standalone profile report keeps its wider scope.
+    const auto renderStart = unified ? FrameClock::now() : FrameClock::time_point{};
     // Execute the games gfx commands
     mInterpreter->Run(commands, mtxReplacements);
-    // Renders the game frame buffer to the final window and finishes the GUI
+    const auto rendered = (profile || unified) ? FrameClock::now() : FrameClock::time_point{};
     gui->EndDraw();
+    // The lower panel shows the HUD during gameplay and the ImGui menu while it is open.
+    {
+        const char* panels = std::getenv("SDL_BANANA_PANELS");
+        const auto menu = gui->GetMenu();
+        if (panels != nullptr && std::strcmp(panels, "stack") == 0 && (!menu || !menu->IsVisible())) {
+            mInterpreter->GetCurrentRenderingAPI()->CompositeFramebufferToBottomHalf(
+                mInterpreter->GetSecondaryFrameBuffer(), static_cast<int>(GetWidth()), static_cast<int>(GetHeight()));
+        }
+    }
+    const auto composited = (profile || unified) ? FrameClock::now() : FrameClock::time_point{};
     // Finalize swap buffers
     mInterpreter->EndFrame();
+    if (unified) {
+        BananaUnifiedTelemetry::Draw(start, renderStart, rendered, composited, FrameClock::now());
+    } else if (profile) {
+        static FrameTiming timing{ .windowStart = start };
+        timing.Record(start, rendered, composited, FrameClock::now(), mInterpreter->mCurDimensions.width,
+                      mInterpreter->mCurDimensions.height, mInterpreter->GetTargetFps());
+    }
 
     return true;
 }

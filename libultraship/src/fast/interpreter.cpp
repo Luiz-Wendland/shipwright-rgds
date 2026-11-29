@@ -1,5 +1,11 @@
 #define NOMINMAX
 
+#include <cstdlib>
+#include <cstring>
+#include <chrono>
+#include <array>
+#include <cstdio>
+
 #include <math.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -135,9 +141,37 @@ void GfxSetInstance(std::shared_ptr<Interpreter> gfx) {
 static constexpr float N64_PRIM_DEPTH_MAX = 32767.0f;
 
 void Interpreter::Flush() {
+    if (sFast3dDetailSample.active) {
+        ++sFast3dDetailSample.flushCalls;
+    }
     if (mBufVboLen > 0) {
-        mRapi->SetCurrentPrimDepth((float)mRdp->prim_depth / N64_PRIM_DEPTH_MAX);
-        mRapi->DrawTriangles(mBufVbo, mBufVboLen, mBufVboNumTris);
+        if (sFast3dDetailSample.shadowActive) {
+            if (sFast3dDetailSample.eventCount < sFast3dDetailSample.shadowEvents.size()) {
+                auto& event = sFast3dDetailSample.shadowEvents[sFast3dDetailSample.eventCount++];
+                event.opcode = sFast3dDetailSample.currentOpcode;
+                event.triangles = static_cast<uint32_t>(mBufVboNumTris);
+                event.floatsPerVertex =
+                    mBufVboNumTris == 0 ? 0 : static_cast<uint32_t>(mBufVboLen / (mBufVboNumTris * 3));
+            } else {
+                ++sFast3dDetailSample.overflowEvents;
+            }
+        }
+        // Interpolated draws share one lower-panel HUD texture per simulation update.
+        // Continue interpreting its commands so state for the main framebuffer stays consistent.
+        const bool cachedHud = mSecondaryFrameBufferId >= 0 && mFbActive &&
+                               mActiveFrameBuffer != mFrameBuffers.end() &&
+                               mActiveFrameBuffer->first == mSecondaryFrameBufferId && mInterpolationIndex > 0;
+        if (!cachedHud) {
+            mRapi->SetCurrentPrimDepth((float)mRdp->prim_depth / N64_PRIM_DEPTH_MAX);
+            const auto drawStart = sFast3dDetailSample.active ? std::chrono::steady_clock::now()
+                                                               : std::chrono::steady_clock::time_point{};
+            mRapi->DrawTriangles(mBufVbo, mBufVboLen, mBufVboNumTris);
+            if (sFast3dDetailSample.active) {
+                sFast3dDetailSample.drawWallMs +=
+                    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - drawStart).count();
+                ++sFast3dDetailSample.drawCalls;
+            }
+        }
         mBufVboLen = 0;
         mBufVboNumTris = 0;
     }
@@ -5044,10 +5078,13 @@ bool Interpreter::ViewportMatchesRendererResolution() {
     // to avoid issues with retina scaling.
     return false;
 #else
-    if (mCurDimensions.width == mGameWindowViewport.width && mCurDimensions.height == mGameWindowViewport.height) {
-        return true;
+    const char* panels = std::getenv("SDL_BANANA_PANELS");
+    if (panels != nullptr && std::strcmp(panels, "stack") == 0) {
+        // Keep the game image in its own FBO so pause and other effects can
+        // copy it independently of the stacked EGL scanout buffer.
+        return false;
     }
-    return false;
+    return mCurDimensions.width == mGameWindowViewport.width && mCurDimensions.height == mGameWindowViewport.height;
 #endif
 }
 
@@ -5100,6 +5137,8 @@ void Interpreter::StartFrame() {
     }
 
     mFbActive = false;
+    mMainRasterRegion.reset();
+    mSecondaryRasterRegion.reset();
 }
 
 GfxExecStack g_exec_stack = {};
@@ -5249,8 +5288,18 @@ int Interpreter::CreateFrameBuffer(uint32_t width, uint32_t height, uint32_t nat
 }
 
 void Interpreter::SetFrameBuffer(int fb, float noiseScale) {
+    if (fb == mSecondaryFrameBufferId && !mFbActive) {
+        mMainRasterRegion = RasterRegion{ mRdp->viewport, mRdp->scissor };
+        if (mSecondaryRasterRegion) {
+            mRdp->viewport = mSecondaryRasterRegion->viewport;
+            mRdp->scissor = mSecondaryRasterRegion->scissor;
+            mRdp->viewport_or_scissor_changed = true;
+        }
+    }
     mRapi->StartDrawToFramebuffer(fb, noiseScale);
-    mRapi->ClearFramebuffer(false, true);
+    if (fb != mSecondaryFrameBufferId || mInterpolationIndex == 0) {
+        mRapi->ClearFramebuffer(false, true);
+    }
 }
 
 void Interpreter::CopyFrameBuffer(int fb_dst_id, int fb_src_id, bool copyOnce, bool* hasCopiedPtr) {
@@ -5296,15 +5345,24 @@ void Interpreter::CopyFrameBuffer(int fb_dst_id, int fb_src_id, bool copyOnce, b
 }
 
 void Interpreter::ResetFrameBuffer() {
-    mRapi->StartDrawToFramebuffer(0, (float)mCurDimensions.height / mNativeDimensions.height);
+    mRapi->StartDrawToFramebuffer(mRendersToFb ? mGameFb : 0, (float)mCurDimensions.height / mNativeDimensions.height);
+    // Raster coordinates have already been transformed for the previous target.
+    if (mMainRasterRegion) {
+        mSecondaryRasterRegion = RasterRegion{ mRdp->viewport, mRdp->scissor };
+        mRdp->viewport = mMainRasterRegion->viewport;
+        mRdp->scissor = mMainRasterRegion->scissor;
+        mMainRasterRegion.reset();
+    }
+    mRdp->viewport_or_scissor_changed = true;
+    mRenderingState.viewport = {};
+    mRenderingState.scissor = {};
 }
 
 void Interpreter::AdjustPixelDepthCoordinates(float& x, float& y) {
     x = x * RATIO_X(mActiveFrameBuffer, mCurDimensions) -
         (mNativeDimensions.width * RATIO_X(mActiveFrameBuffer, mCurDimensions) - mCurDimensions.width) / 2;
     y *= RATIO_Y(mActiveFrameBuffer, mCurDimensions);
-    if (!mRendersToFb || (mMsaaLevel > 1 && mCurDimensions.width == mGameWindowViewport.width &&
-                          mCurDimensions.height == mGameWindowViewport.height)) {
+    if (!mRendersToFb || (mMsaaLevel > 1 && ViewportMatchesRendererResolution())) {
         x += mGameWindowViewport.x;
         y += mGfxCurrentWindowDimensions.height - (mGameWindowViewport.y + mGameWindowViewport.height);
     }

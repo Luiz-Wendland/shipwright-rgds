@@ -163,6 +163,13 @@ class Fast3dGui : public Ship::Gui {
     GuiWindowInitData mImpl;                 ///< Backend-specific window/context handles passed to Init().
 
   private:
+    void TogglePortMenu();
+    void HandleLowerPanelTouch(const SDL_Event& event);
+
+    bool mMenuTouchPressed = false;
+    SDL_TouchID mMenuTouchDevice = 0;
+    SDL_FingerID mMenuTouchFinger = 0;
+
     /** @brief Applies any pending resolution or MSAA changes to the render target. */
     void ApplyResolutionChanges();
 

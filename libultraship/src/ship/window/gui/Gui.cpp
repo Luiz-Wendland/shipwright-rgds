@@ -2,6 +2,8 @@
 
 #include "ship/window/gui/Gui.h"
 
+#include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <utility>
 #include <string>
@@ -19,6 +21,15 @@
 namespace Ship {
 #define TOGGLE_BTN ImGuiKey_F1
 #define TOGGLE_PAD_BTN ImGuiKey_GamepadBack
+
+static bool IsBananaStackedPanels() {
+    static int cached = -1;
+    if (cached < 0) {
+        const char* env = std::getenv("SDL_BANANA_PANELS");
+        cached = (env != nullptr && std::strcmp(env, "stack") == 0) ? 1 : 0;
+    }
+    return cached == 1;
+}
 
 Gui::Gui(std::vector<std::shared_ptr<GuiWindow>> guiWindows) : mNeedsConsoleVariableSave(false) {
     mGameOverlay = std::make_shared<GameOverlay>();
@@ -201,8 +212,10 @@ void Gui::DrawMenu() {
     }
 
     const ImGuiViewport* viewport = ImGui::GetMainViewport();
+    const float deckHeight = IsBananaStackedPanels() ? std::floor(static_cast<float>(wnd->GetHeight()) * 0.5f)
+                                                     : static_cast<float>(wnd->GetHeight());
     ImGui::SetNextWindowPos(viewport->WorkPos);
-    ImGui::SetNextWindowSize(ImVec2((int)wnd->GetWidth(), (int)wnd->GetHeight()));
+    ImGui::SetNextWindowSize(ImVec2(static_cast<float>(wnd->GetWidth()), deckHeight));
     ImGui::SetNextWindowViewport(viewport->ID);
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0.0f, 0.0f));
     ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
@@ -217,7 +230,7 @@ void Gui::DrawMenu() {
     if (!ImGui::DockBuilderGetNode(dockId)) {
         ImGui::DockBuilderRemoveNode(dockId);
         ImGui::DockBuilderAddNode(dockId, ImGuiDockNodeFlags_NoTabBar);
-        ImGui::DockBuilderSetNodeSize(dockId, ImVec2(viewport->Size.x, viewport->Size.y));
+        ImGui::DockBuilderSetNodeSize(dockId, ImVec2(viewport->Size.x, deckHeight));
 
         ImGui::DockBuilderDockWindow("Main Game", dockId);
 
@@ -226,21 +239,19 @@ void Gui::DrawMenu() {
 
     ImGui::DockSpace(dockId, ImVec2(0.0f, 0.0f), ImGuiDockNodeFlags_None | ImGuiDockNodeFlags_NoDockingInCentralNode);
 
-    if (ImGui::IsKeyPressed(TOGGLE_BTN, false) || ImGui::IsKeyPressed(ImGuiKey_Escape, false) ||
-        (ImGui::IsKeyPressed(TOGGLE_PAD_BTN, false) &&
-         Ship::Context::GetRawInstance()->GetConsoleVariables()->GetInteger(CVAR_IMGUI_CONTROLLER_NAV, 0))) {
-        if ((ImGui::IsKeyPressed(ImGuiKey_Escape, false) || ImGui::IsKeyPressed(TOGGLE_PAD_BTN, false)) && GetMenu()) {
-            GetMenu()->ToggleVisibility();
-        } else if ((ImGui::IsKeyPressed(TOGGLE_BTN, false) || ImGui::IsKeyPressed(TOGGLE_PAD_BTN, false)) &&
-                   GetMenuBar()) {
-            GetMenuBar()->ToggleVisibility();
-        }
-        Ship::Context::GetRawInstance()->GetWindow()->GetMouseStateManager()->UpdateMouseCapture();
-        if (Ship::Context::GetRawInstance()->GetConsoleVariables()->GetInteger(CVAR_IMGUI_CONTROLLER_NAV, 0) &&
-            GetMenuOrMenubarVisible()) {
-            mImGuiIo->ConfigFlags |= ImGuiConfigFlags_NavEnableGamepad;
-        } else {
-            mImGuiIo->ConfigFlags &= ~ImGuiConfigFlags_NavEnableGamepad;
+    if (!IsBananaStackedPanels()) {
+        const bool keyboardToggle = ImGui::IsKeyPressed(TOGGLE_BTN, false);
+        const bool escape = ImGui::IsKeyPressed(ImGuiKey_Escape, false);
+        const bool padToggle = ImGui::IsKeyPressed(TOGGLE_PAD_BTN, false) &&
+                               Context::GetRawInstance()->GetConsoleVariables()->GetInteger(CVAR_IMGUI_CONTROLLER_NAV, 0);
+        if (keyboardToggle || escape || padToggle) {
+            if ((escape || padToggle) && GetMenu()) {
+                GetMenu()->ToggleVisibility();
+            } else if ((keyboardToggle || padToggle) && GetMenuBar()) {
+                GetMenuBar()->ToggleVisibility();
+            }
+            Context::GetRawInstance()->GetWindow()->GetMouseStateManager()->UpdateMouseCapture();
+            UpdateGamepadNavigation();
         }
     }
 
@@ -289,6 +300,12 @@ void Gui::StartFrame() {
     ImGuiBackendNewFrame();
     ImGuiWMNewFrame();
     ImGui::NewFrame();
+    if (IsBananaStackedPanels()) {
+        ImGuiViewport* vp = ImGui::GetMainViewport();
+        // The GL backend uses viewport Size to build the projection and GL viewport.
+        // Keep the full drawable size and restrict only the UI work area.
+        vp->WorkSize.y = std::floor(vp->Size.y * 0.5f);
+    }
 }
 
 void Gui::EndFrame() {

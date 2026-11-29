@@ -104,11 +104,27 @@ class GfxRenderingAPIOGL final : public GfxRenderingAPI {
     FilteringMode GetTextureFilter() override;
     void SetSrgbMode() override;
     ImTextureID GetTextureById(int id) override;
+    void CompositeFramebufferToBottomHalf(int fbId, int winW, int winH) override;
 
   private:
+#ifdef USE_OPENGLES
+    bool mSupportsDepthReadback = false;
+    bool mMapVertexBuffer = false;
+    size_t mVertexBufferCapacity = 0;
+    // Opt-in async GPU timing. Tokens are the EXT_disjoint_timer_query values;
+    // core GLES3 query entry points are used, with no glFinish/glReadPixels.
+    bool mGpuTimerAvailable = false;
+    GLuint mGpuTimerQueries[4] = {};
+    bool mGpuTimerPending[4] = {};
+    int mGpuTimerNext = 0;
+    uint64_t mGpuDrawCounter = 0;
+    uint64_t mDiagDrawCounter = 0;
+    void PollGpuTimers();
+#endif
     void SetUniforms(ShaderProgram* prg) const;
     std::string BuildFsShader(const CCFeatures& cc_features);
     void SetPerDrawUniforms();
+    bool mSkipRedundantUniforms = false;
 
     std::vector<TextureInfo> textures;
     GLuint mCurrentTextureIds[SHADER_MAX_TEXTURES] = {};

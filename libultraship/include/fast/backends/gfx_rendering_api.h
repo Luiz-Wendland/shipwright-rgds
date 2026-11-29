@@ -79,6 +79,11 @@ class GfxRenderingAPI {
     virtual void SetSrgbMode() = 0;
     virtual ImTextureID GetTextureById(int id) = 0;
     virtual void SetCurrentPrimDepth(float depth) = 0;
+    virtual void CompositeFramebufferToBottomHalf(int fbId, int winW, int winH) {
+        (void)fbId;
+        (void)winW;
+        (void)winH;
+    }
 
   protected:
     int8_t mCurrentDepthTest = 0;

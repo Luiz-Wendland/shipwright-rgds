@@ -1105,6 +1105,175 @@ void GfxRenderingAPIOGL::SetSrgbMode() {
 ImTextureID GfxRenderingAPIOGL::GetTextureById(int id) {
     return reinterpret_cast<ImTextureID>(id);
 }
+
+void GfxRenderingAPIOGL::CompositeFramebufferToBottomHalf(int fbId, int winW, int winH) {
+    if (winW <= 0 || winH <= 1) {
+        return;
+    }
+
+    GLint prevFbo = 0;
+    GLint prevViewport[4] = { 0, 0, 0, 0 };
+    GLint prevScissor[4] = { 0, 0, 0, 0 };
+    GLboolean prevScissorTest = glIsEnabled(GL_SCISSOR_TEST);
+    GLboolean prevBlend = glIsEnabled(GL_BLEND);
+    GLboolean prevDepth = glIsEnabled(GL_DEPTH_TEST);
+    GLboolean prevCull = glIsEnabled(GL_CULL_FACE);
+    GLint prevProgram = 0;
+    GLint prevActiveTex = GL_TEXTURE0;
+    GLint prevTex2D = 0;
+    GLint prevArrayBuf = 0;
+#if defined(__APPLE__) || defined(USE_OPENGLES)
+    GLint prevVao = 0;
+    glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &prevVao);
+#endif
+
+    glGetIntegerv(GL_FRAMEBUFFER_BINDING, &prevFbo);
+    glGetIntegerv(GL_VIEWPORT, prevViewport);
+    glGetIntegerv(GL_SCISSOR_BOX, prevScissor);
+    glGetIntegerv(GL_CURRENT_PROGRAM, &prevProgram);
+    glGetIntegerv(GL_ACTIVE_TEXTURE, &prevActiveTex);
+    glActiveTexture(GL_TEXTURE0);
+    glGetIntegerv(GL_TEXTURE_BINDING_2D, &prevTex2D);
+    glGetIntegerv(GL_ARRAY_BUFFER_BINDING, &prevArrayBuf);
+
+    const int botH = winH / 2;
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glViewport(0, 0, winW, botH);
+    glEnable(GL_SCISSOR_TEST);
+    glScissor(0, 0, winW, botH);
+    // An active HUD draws an opaque quad over the whole panel.
+    if (fbId >= 0 && static_cast<size_t>(fbId) < mFrameBuffers.size() && mFrameBuffers[fbId].clrbuf != 0) {
+        static GLuint sBlitProg = 0;
+        static GLuint sBlitVbo = 0;
+        static GLuint sBlitVao = 0;
+        static GLint sTexLoc = -1;
+
+        if (sBlitProg == 0) {
+#if defined(USE_OPENGLES)
+            const char* vsSrc =
+                "#version 300 es\n"
+                "layout(location = 0) in vec2 aPos;\n"
+                "layout(location = 1) in vec2 aUv;\n"
+                "out vec2 vUv;\n"
+                "void main() {\n"
+                "    vUv = aUv;\n"
+                "    gl_Position = vec4(aPos, 0.0, 1.0);\n"
+                "}\n";
+            const char* fsSrc =
+                "#version 300 es\n"
+                "precision mediump float;\n"
+                "in vec2 vUv;\n"
+                "uniform sampler2D uTex;\n"
+                "out vec4 fragColor;\n"
+                "void main() {\n"
+                "    fragColor = vec4(texture(uTex, vUv).rgb, 1.0);\n"
+                "}\n";
+#else
+            const char* vsSrc =
+                "#version 120\n"
+                "attribute vec2 aPos;\n"
+                "attribute vec2 aUv;\n"
+                "varying vec2 vUv;\n"
+                "void main() {\n"
+                "    vUv = aUv;\n"
+                "    gl_Position = vec4(aPos, 0.0, 1.0);\n"
+                "}\n";
+            const char* fsSrc =
+                "#version 120\n"
+                "varying vec2 vUv;\n"
+                "uniform sampler2D uTex;\n"
+                "void main() {\n"
+                "    gl_FragColor = vec4(texture2D(uTex, vUv).rgb, 1.0);\n"
+                "}\n";
+#endif
+            auto compile = [](GLenum type, const char* src) -> GLuint {
+                GLuint sh = glCreateShader(type);
+                glShaderSource(sh, 1, &src, nullptr);
+                glCompileShader(sh);
+                return sh;
+            };
+            GLuint vs = compile(GL_VERTEX_SHADER, vsSrc);
+            GLuint fs = compile(GL_FRAGMENT_SHADER, fsSrc);
+            sBlitProg = glCreateProgram();
+            glAttachShader(sBlitProg, vs);
+            glAttachShader(sBlitProg, fs);
+#if !defined(USE_OPENGLES)
+            glBindAttribLocation(sBlitProg, 0, "aPos");
+            glBindAttribLocation(sBlitProg, 1, "aUv");
+#endif
+            glLinkProgram(sBlitProg);
+            glDeleteShader(vs);
+            glDeleteShader(fs);
+            sTexLoc = glGetUniformLocation(sBlitProg, "uTex");
+
+            static const GLfloat kQuad[] = {
+                -1.0f, -1.0f, 0.0f, 1.0f,
+                 1.0f, -1.0f, 1.0f, 1.0f,
+                -1.0f,  1.0f, 0.0f, 0.0f,
+                 1.0f,  1.0f, 1.0f, 0.0f,
+            };
+#if defined(__APPLE__) || defined(USE_OPENGLES)
+            glGenVertexArrays(1, &sBlitVao);
+            glBindVertexArray(sBlitVao);
+#endif
+            glGenBuffers(1, &sBlitVbo);
+            glBindBuffer(GL_ARRAY_BUFFER, sBlitVbo);
+            glBufferData(GL_ARRAY_BUFFER, sizeof(kQuad), kQuad, GL_STATIC_DRAW);
+            glEnableVertexAttribArray(0);
+            glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 4 * sizeof(GLfloat), reinterpret_cast<void*>(0));
+            glEnableVertexAttribArray(1);
+            glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, 4 * sizeof(GLfloat),
+                                  reinterpret_cast<void*>(2 * sizeof(GLfloat)));
+        }
+
+        glDisable(GL_BLEND);
+        glDisable(GL_DEPTH_TEST);
+        glDisable(GL_CULL_FACE);
+
+        glUseProgram(sBlitProg);
+#if defined(__APPLE__) || defined(USE_OPENGLES)
+        glBindVertexArray(sBlitVao);
+#else
+        glBindBuffer(GL_ARRAY_BUFFER, sBlitVbo);
+        glEnableVertexAttribArray(0);
+        glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 4 * sizeof(GLfloat), reinterpret_cast<void*>(0));
+        glEnableVertexAttribArray(1);
+        glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, 4 * sizeof(GLfloat),
+                              reinterpret_cast<void*>(2 * sizeof(GLfloat)));
+#endif
+        glBindTexture(GL_TEXTURE_2D, mFrameBuffers[fbId].clrbuf);
+        if (sTexLoc >= 0) {
+            glUniform1i(sTexLoc, 0);
+        }
+        glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    } else {
+        glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+        glClear(GL_COLOR_BUFFER_BIT);
+    }
+
+#if defined(__APPLE__) || defined(USE_OPENGLES)
+    glBindVertexArray(prevVao);
+#endif
+    glBindBuffer(GL_ARRAY_BUFFER, prevArrayBuf);
+    glBindTexture(GL_TEXTURE_2D, prevTex2D);
+    glActiveTexture(prevActiveTex);
+    glUseProgram(prevProgram);
+    glViewport(prevViewport[0], prevViewport[1], prevViewport[2], prevViewport[3]);
+    glScissor(prevScissor[0], prevScissor[1], prevScissor[2], prevScissor[3]);
+    if (!prevScissorTest) {
+        glDisable(GL_SCISSOR_TEST);
+    }
+    if (prevBlend) {
+        glEnable(GL_BLEND);
+    }
+    if (prevDepth) {
+        glEnable(GL_DEPTH_TEST);
+    }
+    if (prevCull) {
+        glEnable(GL_CULL_FACE);
+    }
+    glBindFramebuffer(GL_FRAMEBUFFER, prevFbo);
+}
 } // namespace Fast
 #endif
 

@@ -1,5 +1,7 @@
 #pragma once
 
+#include <optional>
+
 #include <stdbool.h>
 #include <stdint.h>
 #include <unordered_map>
@@ -409,6 +411,22 @@ class Interpreter {
     void RegisterFbTexture(const void* cpuAddr, int fbId);
     void UnregisterFbTexture(const void* cpuAddr);
 
+    void SetSecondaryFrameBuffer(int32_t fbId) {
+        mSecondaryFrameBufferId = fbId;
+    }
+    int32_t GetSecondaryFrameBuffer() const {
+        return mSecondaryFrameBufferId;
+    }
+    void SetShadowReplayContext(uint32_t scene, uint32_t gameplayTick, uint32_t subframe, uint32_t subframeCount,
+                                bool validTick, bool interpolated) {
+        mShadowScene = scene;
+        mShadowGameplayTick = gameplayTick;
+        mShadowSubframe = subframe;
+        mShadowSubframeCount = subframeCount;
+        mShadowTickValid = validTick;
+        mShadowInterpolated = interpolated;
+    }
+
     void SetNativeDimensions(float width, float height);
     void SetResolutionMultiplier(float multiplier);
     void SetMsaaLevel(uint32_t level);
@@ -517,6 +535,19 @@ class Interpreter {
     int32_t mCurWindowPosX{};
     int32_t mCurWindowPosY{};
     GfxDimensions mCurDimensions{};        // gfx_current_dimensions;
+    int32_t mSecondaryFrameBufferId = -1;
+    uint32_t mShadowScene = 0;
+    uint32_t mShadowGameplayTick = 0;
+    uint32_t mShadowSubframe = 0;
+    uint32_t mShadowSubframeCount = 0;
+    bool mShadowTickValid = false;
+    bool mShadowInterpolated = false;
+    struct RasterRegion {
+        XYWidthHeight viewport;
+        XYWidthHeight scissor;
+    };
+    std::optional<RasterRegion> mMainRasterRegion;
+    std::optional<RasterRegion> mSecondaryRasterRegion;
     GfxDimensions mPrvDimensions{};        // gfx_prev_dimensions;
     XYWidthHeight mGameWindowViewport{};   // gfx_current_game_window_viewport;
     XYWidthHeight mNativeDimensions{};     // gfx_native_dimensions;

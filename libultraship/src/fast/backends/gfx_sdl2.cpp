@@ -385,6 +385,17 @@ void GfxWindowBackendSDL2::Init(const char* gameName, const char* gfxApiName, bo
         flags = flags | SDL_WINDOW_METAL;
     }
 
+    if (const char* bananaPanels = getenv("SDL_BANANA_PANELS"); bananaPanels != nullptr && bananaPanels[0] != '\0') {
+        SDL_DisplayMode dm{};
+        if (SDL_GetDesktopDisplayMode(0, &dm) == 0 && dm.w > 0 && dm.h > 0) {
+            mWindowWidth = dm.w;
+            mWindowHeight = dm.h;
+            posX = 0;
+            posY = 0;
+            flags |= SDL_WINDOW_FULLSCREEN_DESKTOP | SDL_WINDOW_BORDERLESS;
+        }
+    }
+
     mWnd = SDL_CreateWindow(title, posX, posY, mWindowWidth, mWindowHeight, flags);
 #ifdef _WIN32
     // Get Windows window handle and use it to subclass the window procedure.

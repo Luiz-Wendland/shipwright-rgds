@@ -39,6 +39,18 @@ IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND hWnd, UINT msg, WPARA
 
 namespace Fast {
 
+namespace {
+
+bool HasBananaStackedPanels() {
+    static const bool stacked = [] {
+        const char* panels = SDL_getenv("SDL_BANANA_PANELS");
+        return panels != nullptr && SDL_strcmp(panels, "stack") == 0;
+    }();
+    return stacked;
+}
+
+} // namespace
+
 Fast3dGui::Fast3dGui() : Ship::Gui() {
 }
 
@@ -68,12 +80,36 @@ bool Fast3dGui::SupportsViewports() {
 void Fast3dGui::HandleWindowEvents(Fast::WindowEvent event) {
     switch (mImpl.Backend) {
         case WindowBackend::FAST3D_SDL_OPENGL:
-        case WindowBackend::FAST3D_SDL_METAL:
-            ImGui_ImplSDL2_ProcessEvent(static_cast<const SDL_Event*>(event.Sdl.Event));
+        case WindowBackend::FAST3D_SDL_METAL: {
+            const auto& sdlEvent = *static_cast<const SDL_Event*>(event.Sdl.Event);
+            const bool stacked = HasBananaStackedPanels();
+            const bool touchMouseEvent =
+                (sdlEvent.type == SDL_MOUSEMOTION && sdlEvent.motion.which == SDL_TOUCH_MOUSEID) ||
+                ((sdlEvent.type == SDL_MOUSEBUTTONDOWN || sdlEvent.type == SDL_MOUSEBUTTONUP) &&
+                 sdlEvent.button.which == SDL_TOUCH_MOUSEID);
+            if (stacked && (sdlEvent.type == SDL_FINGERDOWN || sdlEvent.type == SDL_FINGERMOTION ||
+                            sdlEvent.type == SDL_FINGERUP)) {
+                HandleLowerPanelTouch(sdlEvent);
+            } else if (!stacked || !touchMouseEvent) {
+                ImGui_ImplSDL2_ProcessEvent(&sdlEvent);
+            }
+            if (stacked && sdlEvent.type == SDL_CONTROLLERBUTTONDOWN) {
+                if (sdlEvent.cbutton.button == SDL_CONTROLLER_BUTTON_BACK) {
+                    TogglePortMenu();
+                } else if (sdlEvent.cbutton.button == SDL_CONTROLLER_BUTTON_START ||
+                           sdlEvent.cbutton.button == SDL_CONTROLLER_BUTTON_GUIDE) {
+                    SDL_GameController* controller = SDL_GameControllerFromInstanceID(sdlEvent.cbutton.which);
+                    if (controller != nullptr && SDL_GameControllerGetButton(controller, SDL_CONTROLLER_BUTTON_GUIDE) &&
+                        SDL_GameControllerGetButton(controller, SDL_CONTROLLER_BUTTON_START)) {
+                        Ship::Context::GetRawInstance()->GetWindow()->Close();
+                    }
+                }
+            }
 #if defined(__ANDROID__) || defined(__IOS__)
             Ship::Mobile::ImGuiProcessEvent(ImGui::GetIO().WantTextInput);
 #endif
             break;
+        }
 #ifdef ENABLE_DX11
         case WindowBackend::FAST3D_DXGI_DX11:
             ImGui_ImplWin32_WndProcHandler(static_cast<HWND>(event.Win32.Handle), event.Win32.Msg, event.Win32.Param1,
@@ -357,6 +393,46 @@ void Fast3dGui::CalculateGameViewport() {
     }
 
     ImGui::End();
+}
+
+void Fast3dGui::TogglePortMenu() {
+    if (auto menu = GetMenu()) {
+        if (mMenuTouchPressed && menu->IsVisible()) {
+            ImGui::GetIO().AddMouseButtonEvent(0, false);
+            mMenuTouchPressed = false;
+        }
+        menu->ToggleVisibility();
+        Ship::Context::GetRawInstance()->GetWindow()->GetMouseStateManager()->UpdateMouseCapture();
+        UpdateGamepadNavigation();
+    }
+}
+
+void Fast3dGui::HandleLowerPanelTouch(const SDL_Event& event) {
+    const auto& finger = event.tfinger;
+    if (event.type == SDL_FINGERDOWN) {
+        const auto menu = GetMenu();
+        if (mMenuTouchPressed || !menu || !menu->IsVisible() || finger.y < 0.5f) {
+            return;
+        }
+        mMenuTouchPressed = true;
+        mMenuTouchDevice = finger.touchId;
+        mMenuTouchFinger = finger.fingerId;
+    }
+
+    if (!mMenuTouchPressed || finger.touchId != mMenuTouchDevice || finger.fingerId != mMenuTouchFinger) {
+        return;
+    }
+
+    const auto* viewport = ImGui::GetMainViewport();
+    auto& io = ImGui::GetIO();
+    io.AddMouseSourceEvent(ImGuiMouseSource_TouchScreen);
+    io.AddMousePosEvent(viewport->Pos.x + finger.x * viewport->Size.x, viewport->Pos.y + finger.y * viewport->Size.y);
+    if (event.type != SDL_FINGERMOTION) {
+        io.AddMouseButtonEvent(0, event.type == SDL_FINGERDOWN);
+    }
+    if (event.type == SDL_FINGERUP) {
+        mMenuTouchPressed = false;
+    }
 }
 
 void Fast3dGui::DrawGame() {
