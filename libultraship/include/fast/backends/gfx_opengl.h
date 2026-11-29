@@ -116,9 +116,46 @@ class GfxRenderingAPIOGL final : public GfxRenderingAPI {
 
   private:
 #ifdef USE_OPENGLES
+    // BananaOS vertex-streaming A/B gate. baseline/map keep the historical
+    // behaviour; ring and persistent avoid a whole-buffer reallocation per
+    // draw by reserving aligned, non-overlapping regions in a larger buffer.
+    enum class VboStreamMode : uint8_t { Baseline, Map, Ring, RingUnsync, Persistent };
+    struct RetiredStreamBuffer {
+        GLuint buffer = 0;
+        GLsync sync = nullptr;
+        size_t capacity = 0;
+    };
+    // A fence mark covers every write up to endOffset in the current buffer.
+    // It is created at a Run boundary (never mid-draw) and polled with a zero
+    // timeout, so no glFinish/glFlush is needed to reclaim a region.
+    struct StreamFenceMark {
+        GLsync sync = nullptr;
+        size_t endOffset = 0;
+    };
+    using BufferStorageExtFn = void (*)(GLenum, GLsizeiptr, const void*, GLbitfield);
+
     bool mSupportsDepthReadback = false;
     bool mMapVertexBuffer = false;
     size_t mVertexBufferCapacity = 0;
+
+    VboStreamMode mVboMode = VboStreamMode::Baseline;
+    bool mSupportsBufferStorage = false;
+    BufferStorageExtFn mBufferStorageExt = nullptr;
+    void* mPersistentData = nullptr;
+    GLuint mBoundStreamBuffer = 0;
+    size_t mStreamCapacity = 0;
+    size_t mStreamOffset = 0;
+    size_t mRunBytes = 0;
+    size_t mLastRunBytes = 0;
+    size_t mPeakRunBytes = 0;
+    size_t mDesiredCapacity = 0;
+    size_t mFencedOffset = 0;
+    std::vector<StreamFenceMark> mStreamFenceMarks;
+    std::vector<RetiredStreamBuffer> mRetiredBuffers;
+    void PrepareStreamBuffer(size_t bytes, size_t vertexStride);
+    void RetireStreamBuffer();
+    void PollStreamFences();
+
     // Opt-in async GPU timing. Tokens are the EXT_disjoint_timer_query values;
     // core GLES3 query entry points are used, with no glFinish/glReadPixels.
     bool mGpuTimerAvailable = false;

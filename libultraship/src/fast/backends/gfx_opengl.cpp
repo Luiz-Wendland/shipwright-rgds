@@ -5,6 +5,8 @@
 #include <stdbool.h>
 #include <stdio.h>
 
+#include <algorithm>
+#include <cstddef>
 #include <cstring>
 #include <map>
 #include <unordered_map>
@@ -38,6 +40,35 @@ namespace Diag = BananaFast3dDiag;
 // Defined locally so the build does not depend on gl2ext.h being included.
 static constexpr GLenum kBananaTimeElapsedExt = 0x88BF;
 static constexpr GLenum kBananaGpuDisjointExt = 0x8FBB;
+
+// GL_EXT_buffer_storage tokens (Khronos GLES2/gl2ext.h, verified locally in
+// /usr/include/GLES2/gl2ext.h). glBufferStorageEXT is resolved at runtime;
+// the BananaOS GLESv2 stub does not export a core glBufferStorage symbol.
+static constexpr GLbitfield kBananaMapWriteBitExt = 0x0002;
+static constexpr GLbitfield kBananaMapPersistentBitExt = 0x0040;
+static constexpr GLbitfield kBananaMapCoherentBitExt = 0x0080;
+static constexpr GLbitfield kBananaDynamicStorageBitExt = 0x0100;
+
+// Ring regions are aligned to the active shader's vertex stride (a whole
+// number of vertices), so glDrawArrays' `first` argument is the only thing
+// that changes per draw: attribute pointers/stride stay exactly as configured
+// in LoadShader. No glVertexAttribPointer call is added to the draw path.
+static constexpr size_t kBananaInitialStreamCapacity = 64 * 1024;
+static constexpr size_t kBananaMaxRetiredBuffers = 8;
+
+static size_t BananaAlignUp(size_t value, size_t alignment) {
+    if (alignment <= 1) return value;
+    const size_t remainder = value % alignment;
+    return remainder == 0 ? value : value + (alignment - remainder);
+}
+
+static bool BananaFenceSignaled(GLsync sync) {
+    const GLenum status = glClientWaitSync(sync, 0, 0);
+    const bool signaled = status == GL_ALREADY_SIGNALED || status == GL_CONDITION_SATISFIED ||
+                          status == GL_WAIT_FAILED;
+    if (BananaFast3dDiag::Enabled()) BananaFast3dDiag::RecordFencePoll(signaled);
+    return signaled;
+}
 #endif
 
 int GfxRenderingAPIOGL::GetMaxTextureSize() {
@@ -719,6 +750,122 @@ void GfxRenderingAPIOGL::SetUseAlpha(bool use_alpha) {
     }
 }
 
+#ifdef USE_OPENGLES
+void GfxRenderingAPIOGL::PollStreamFences() {
+    for (size_t i = mRetiredBuffers.size(); i-- > 0;) {
+        RetiredStreamBuffer& retired = mRetiredBuffers[i];
+        if (retired.sync != nullptr && !BananaFenceSignaled(retired.sync)) continue;
+        if (retired.sync != nullptr) {
+            glDeleteSync(retired.sync);
+            retired.sync = nullptr;
+        }
+        glDeleteBuffers(1, &retired.buffer);
+        if (Diag::Enabled()) Diag::RecordStreamDelete();
+        mRetiredBuffers.erase(mRetiredBuffers.begin() + static_cast<ptrdiff_t>(i));
+    }
+    for (size_t i = mStreamFenceMarks.size(); i-- > 0;) {
+        StreamFenceMark& mark = mStreamFenceMarks[i];
+        if (!BananaFenceSignaled(mark.sync)) continue;
+        glDeleteSync(mark.sync);
+        mStreamFenceMarks.erase(mStreamFenceMarks.begin() + static_cast<ptrdiff_t>(i));
+    }
+}
+
+void GfxRenderingAPIOGL::RetireStreamBuffer() {
+    if (mOpenglVbo == 0) return;
+    if (mPersistentData != nullptr) {
+        glBindBuffer(GL_ARRAY_BUFFER, mOpenglVbo);
+        glUnmapBuffer(GL_ARRAY_BUFFER);
+        mPersistentData = nullptr;
+    }
+    // One fence covers every write made to the buffer being retired.
+    GLsync sync = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+    if (sync != nullptr && Diag::Enabled()) Diag::RecordFenceCreate();
+    for (StreamFenceMark& mark : mStreamFenceMarks) {
+        if (mark.sync != nullptr && mark.sync != sync) glDeleteSync(mark.sync);
+    }
+    mStreamFenceMarks.clear();
+    mFencedOffset = 0;
+    // Reclaim whatever is already complete so a long GPU backlog cannot grow
+    // the retirement list without bound.
+    PollStreamFences();
+    mRetiredBuffers.push_back({ mOpenglVbo, sync, mStreamCapacity });
+    if (Diag::Enabled()) Diag::RecordStreamRetire();
+    mOpenglVbo = 0;
+    mBoundStreamBuffer = 0;
+    mStreamCapacity = 0;
+    mStreamOffset = 0;
+}
+
+void GfxRenderingAPIOGL::PrepareStreamBuffer(size_t bytes, size_t vertexStride) {
+    const size_t region = BananaAlignUp(bytes, vertexStride);
+    const size_t needed = region == 0 ? vertexStride : region;
+    if (mOpenglVbo != 0 && mStreamCapacity >= needed && mStreamOffset + needed <= mStreamCapacity) return;
+
+    // Try to wrap inside the same buffer. Wrapping is allowed only when no
+    // pending fence covers the beginning of the buffer, i.e. the region about
+    // to be reused is provably no longer read by the GPU.
+    if (mOpenglVbo != 0 && mStreamCapacity >= needed && mStreamOffset + needed > mStreamCapacity) {
+        bool safe = true;
+        for (size_t i = mStreamFenceMarks.size(); i-- > 0;) {
+            if (BananaFenceSignaled(mStreamFenceMarks[i].sync)) {
+                glDeleteSync(mStreamFenceMarks[i].sync);
+                mStreamFenceMarks.erase(mStreamFenceMarks.begin() + static_cast<ptrdiff_t>(i));
+            }
+        }
+        for (const StreamFenceMark& mark : mStreamFenceMarks) {
+            if (mark.endOffset > 0) { safe = false; break; }
+        }
+        if (safe) {
+            mStreamOffset = 0;
+            if (Diag::Enabled()) Diag::RecordStreamWrap();
+            return;
+        }
+    }
+
+    // Not enough safe space: grow and retire the old buffer. Capacity follows
+    // the measured bytes-per-Run peak (2x, so one Run in flight plus headroom).
+    size_t target = std::max(mDesiredCapacity, std::max(needed, mStreamCapacity));
+    if (target < kBananaInitialStreamCapacity) target = kBananaInitialStreamCapacity;
+    target = BananaAlignUp(target, vertexStride);
+    if (mOpenglVbo != 0) RetireStreamBuffer();
+
+    GLuint buffer = 0;
+    glGenBuffers(1, &buffer);
+    glBindBuffer(GL_ARRAY_BUFFER, buffer);
+    mBoundStreamBuffer = buffer;
+
+    const bool persistent = mVboMode == VboStreamMode::Persistent && mSupportsBufferStorage &&
+                            mBufferStorageExt != nullptr;
+    bool immutableStorage = false;
+    if (persistent) {
+        const GLbitfield flags = kBananaMapWriteBitExt | kBananaMapPersistentBitExt |
+                                 kBananaMapCoherentBitExt | kBananaDynamicStorageBitExt;
+        mBufferStorageExt(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(target), nullptr, flags);
+        immutableStorage = true;
+        mPersistentData = glMapBufferRange(GL_ARRAY_BUFFER, 0, static_cast<GLsizeiptr>(target),
+                                           kBananaMapWriteBitExt | kBananaMapPersistentBitExt |
+                                               kBananaMapCoherentBitExt);
+        if (mPersistentData == nullptr && Diag::Enabled()) Diag::RecordStreamFallback();
+    }
+    if (mPersistentData == nullptr) {
+        if (immutableStorage) {
+            // Immutable storage cannot be resized with glBufferData; recreate
+            // the buffer as ordinary stream storage before falling back.
+            glDeleteBuffers(1, &buffer);
+            glGenBuffers(1, &buffer);
+            glBindBuffer(GL_ARRAY_BUFFER, buffer);
+            mBoundStreamBuffer = buffer;
+        }
+        glBufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(target), nullptr, GL_STREAM_DRAW);
+    }
+    mOpenglVbo = buffer;
+    mStreamCapacity = target;
+    mStreamOffset = 0;
+    mFencedOffset = 0;
+}
+#endif
+
 void GfxRenderingAPIOGL::DrawTriangles(float buf_vbo[], size_t buf_vbo_len, size_t buf_vbo_num_tris) {
     const bool diag = Diag::Enabled();
     // Cheap integer counters run on every draw; clock reads/fingerprints run 1/N.
@@ -789,7 +936,86 @@ void GfxRenderingAPIOGL::DrawTriangles(float buf_vbo[], size_t buf_vbo_len, size
     double vertexPrepMs = 0.0;
     double uploadMs = 0.0;
     unsigned extraStamps = 0;
+    GLint streamFirstVertex = 0;
 #ifdef USE_OPENGLES
+    if (mVboMode == VboStreamMode::Ring || mVboMode == VboStreamMode::RingUnsync ||
+        mVboMode == VboStreamMode::Persistent) {
+        const size_t stride = mCurrentShaderProgram != nullptr && mCurrentShaderProgram->numFloats > 0
+                                  ? static_cast<size_t>(mCurrentShaderProgram->numFloats) * sizeof(float)
+                                  : 4 * sizeof(float);
+        PrepareStreamBuffer(bytes, stride);
+        if (mBoundStreamBuffer != mOpenglVbo) {
+            glBindBuffer(GL_ARRAY_BUFFER, mOpenglVbo);
+            mBoundStreamBuffer = mOpenglVbo;
+        }
+        const size_t region = BananaAlignUp(bytes, stride);
+        const size_t streamOffset = mStreamOffset;
+        streamFirstVertex = static_cast<GLint>(streamOffset / stride);
+        bool streamMapped = false;
+
+        if (mPersistentData != nullptr) {
+            // Persistent path: copy into the still-mapped range, no map/unmap
+            // in the draw path. No glFinish and no client-side fence wait.
+            const auto copyStart = stamp(sampled);
+            std::memcpy(static_cast<uint8_t*>(mPersistentData) + streamOffset, buf_vbo, bytes);
+            if (sampled) {
+                vertexPrepMs += Milli(Clock::now() - copyStart).count();
+                ++extraStamps;
+            }
+            uploaded = true;
+        } else {
+            // Transient ring paths: map only this draw's range, copy, unmap
+            // BEFORE glDrawArrays. GL_MAP_UNSYNCHRONIZED_BIT is used only when
+            // no pending fence covers the region (ownership demonstrable).
+            bool owned = true;
+            for (const StreamFenceMark& mark : mStreamFenceMarks) {
+                if (mark.endOffset > streamOffset) { owned = false; break; }
+            }
+            GLbitfield access = GL_MAP_WRITE_BIT | GL_MAP_INVALIDATE_RANGE_BIT;
+            if (mVboMode == VboStreamMode::RingUnsync && owned) access |= GL_MAP_UNSYNCHRONIZED_BIT;
+            const auto mapStart = stamp(sampled);
+            void* destination = glMapBufferRange(GL_ARRAY_BUFFER, static_cast<GLintptr>(streamOffset),
+                                                 static_cast<GLsizeiptr>(bytes), access);
+            if (destination != nullptr) {
+                std::memcpy(destination, buf_vbo, bytes);
+                if (sampled) {
+                    vertexPrepMs += Milli(Clock::now() - mapStart).count();
+                    ++extraStamps;
+                }
+                const auto unmapStart = stamp(sampled);
+                uploaded = glUnmapBuffer(GL_ARRAY_BUFFER) == GL_TRUE;
+                if (sampled) {
+                    uploadMs += Milli(Clock::now() - unmapStart).count();
+                    ++extraStamps;
+                }
+                streamMapped = uploaded;
+            }
+            if (!uploaded) {
+                // No store resize: subdata into the reserved region instead of
+                // glBufferData, which would shrink/throw away the ring.
+                const auto subStart = stamp(sampled);
+                glBufferSubData(GL_ARRAY_BUFFER, static_cast<GLintptr>(streamOffset),
+                                static_cast<GLsizeiptr>(bytes), buf_vbo);
+                if (sampled) {
+                    uploadMs += Milli(Clock::now() - subStart).count();
+                    ++extraStamps;
+                }
+                uploaded = true;
+                if (diag) {
+                    Diag::RecordStreamSubData();
+                    Diag::RecordStreamFallback();
+                }
+            }
+        }
+        if (uploaded) {
+            mStreamOffset = streamOffset + region;
+            mRunBytes += region;
+            if (diag) Diag::RecordStreamDraw(bytes, streamMapped);
+        } else if (diag) {
+            Diag::RecordStreamFallback();
+        }
+    } else
+#endif
     if (mMapVertexBuffer) {
         if (bytes > mVertexBufferCapacity) {
             const auto orphanStart = stamp(sampled);
@@ -829,7 +1055,6 @@ void GfxRenderingAPIOGL::DrawTriangles(float buf_vbo[], size_t buf_vbo_len, size
             mVertexBufferCapacity = bytes;
         }
     }
-#endif
     if (!uploaded) {
         const auto uploadStart = stamp(sampled);
         glBufferData(GL_ARRAY_BUFFER, bytes, buf_vbo, GL_STREAM_DRAW);
@@ -861,7 +1086,9 @@ void GfxRenderingAPIOGL::DrawTriangles(float buf_vbo[], size_t buf_vbo_len, size
 #endif
 
     const auto t3 = stamp(sampled);
-    glDrawArrays(GL_TRIANGLES, 0, 3 * buf_vbo_num_tris);
+    // Ring modes keep the shader's attribute layout/stride untouched; the
+    // region base is expressed solely through glDrawArrays' `first` argument.
+    glDrawArrays(GL_TRIANGLES, streamFirstVertex, 3 * buf_vbo_num_tris);
     const auto t4 = stamp(sampled);
 #ifdef USE_OPENGLES
     if (gpuQueryActive) glEndQuery(kBananaTimeElapsedExt);
@@ -917,6 +1144,7 @@ void GfxRenderingAPIOGL::Init() {
 
     glGenBuffers(1, &mOpenglVbo);
     glBindBuffer(GL_ARRAY_BUFFER, mOpenglVbo);
+    mBoundStreamBuffer = mOpenglVbo;
 
 #if defined(__APPLE__) || defined(USE_OPENGLES)
     glGenVertexArrays(1, &mOpenglVao);
@@ -946,8 +1174,51 @@ void GfxRenderingAPIOGL::Init() {
     glGetIntegerv(GL_MAX_SAMPLES, &mMaxMsaaLevel);
 #ifdef USE_OPENGLES
     mSupportsDepthReadback = SDL_GL_ExtensionSupported("GL_NV_read_depth_stencil") == SDL_TRUE;
-    const char* stream = SDL_getenv("SOH_BANANA_STREAM_VBO");
-    mMapVertexBuffer = stream != nullptr && SDL_strcmp(stream, "map") == 0;
+
+    // SOH_BANANA_VBO_MODE wins over the legacy SOH_BANANA_STREAM_VBO=map
+    // launcher flag. baseline is the untouched glBufferData-per-draw path.
+    const char* mode = SDL_getenv("SOH_BANANA_VBO_MODE");
+    const char* legacyStream = SDL_getenv("SOH_BANANA_STREAM_VBO");
+    const bool legacyMap = legacyStream != nullptr && SDL_strcmp(legacyStream, "map") == 0;
+    const char* effectiveMode = "baseline";
+    if (mode == nullptr || SDL_strcmp(mode, "") == 0) {
+        mVboMode = legacyMap ? VboStreamMode::Map : VboStreamMode::Baseline;
+        effectiveMode = legacyMap ? "map (legacy SOH_BANANA_STREAM_VBO)" : "baseline";
+    } else if (SDL_strcmp(mode, "baseline") == 0) {
+        mVboMode = VboStreamMode::Baseline;
+        effectiveMode = mode;
+    } else if (SDL_strcmp(mode, "map") == 0) {
+        mVboMode = VboStreamMode::Map;
+        effectiveMode = mode;
+    } else if (SDL_strcmp(mode, "ring") == 0) {
+        mVboMode = VboStreamMode::Ring;
+        effectiveMode = mode;
+    } else if (SDL_strcmp(mode, "ring-unsync") == 0) {
+        mVboMode = VboStreamMode::RingUnsync;
+        effectiveMode = mode;
+    } else if (SDL_strcmp(mode, "persistent") == 0) {
+        mVboMode = VboStreamMode::Persistent;
+        effectiveMode = mode;
+    } else {
+        mVboMode = legacyMap ? VboStreamMode::Map : VboStreamMode::Baseline;
+        effectiveMode = legacyMap ? "map (legacy, unknown VBO_MODE)" : "baseline (unknown VBO_MODE)";
+        SPDLOG_WARN("Banana VBO: unknown SOH_BANANA_VBO_MODE='{}'; using {}", mode, effectiveMode);
+    }
+    mMapVertexBuffer = mVboMode == VboStreamMode::Map;
+
+    mSupportsBufferStorage = SDL_GL_ExtensionSupported("GL_EXT_buffer_storage") == SDL_TRUE;
+    if (mSupportsBufferStorage) {
+        mBufferStorageExt = reinterpret_cast<BufferStorageExtFn>(SDL_GL_GetProcAddress("glBufferStorageEXT"));
+        if (mBufferStorageExt == nullptr) mSupportsBufferStorage = false;
+    }
+    if (mVboMode == VboStreamMode::Persistent && !mSupportsBufferStorage) {
+        SPDLOG_WARN("Banana VBO: GL_EXT_buffer_storage/glBufferStorageEXT unavailable on this runtime; "
+                    "persistent mode falls back to ring-unsync");
+        mVboMode = VboStreamMode::RingUnsync;
+        effectiveMode = "ring-unsync (persistent fallback)";
+        if (Diag::Enabled()) Diag::RecordStreamFallback();
+    }
+
     mGpuTimerAvailable = BananaFast3dDiag::Enabled() &&
                          SDL_GL_ExtensionSupported("GL_EXT_disjoint_timer_query") == SDL_TRUE;
     if (mGpuTimerAvailable) {
@@ -955,6 +1226,19 @@ void GfxRenderingAPIOGL::Init() {
     } else if (BananaFast3dDiag::Enabled()) {
         BananaFast3dDiag::RecordGpuUnavailable();
     }
+
+    if (mVboMode == VboStreamMode::Ring || mVboMode == VboStreamMode::RingUnsync ||
+        mVboMode == VboStreamMode::Persistent) {
+        // Replace the empty placeholder VBO with the aligned streaming arena.
+        glDeleteBuffers(1, &mOpenglVbo);
+        mOpenglVbo = 0;
+        mBoundStreamBuffer = 0;
+        mDesiredCapacity = kBananaInitialStreamCapacity;
+        PrepareStreamBuffer(0, 16);
+    }
+    SPDLOG_INFO("Banana VBO: mode={}, GL_EXT_buffer_storage={}, initial stream capacity={} KiB "
+                "(sized from measured bytes/run)", effectiveMode, mSupportsBufferStorage ? 1 : 0,
+                mStreamCapacity / 1024);
     if (SDL_getenv("SOH_BANANA_PROFILE") != nullptr) {
         SPDLOG_INFO("Banana GLES renderer: {}, native depth readback: {}, vertex uploads: {}",
                     reinterpret_cast<const char*>(glGetString(GL_RENDERER)), mSupportsDepthReadback,
@@ -970,6 +1254,32 @@ void GfxRenderingAPIOGL::OnResize() {
 
 void GfxRenderingAPIOGL::StartFrame() {
     mFrameCount++;
+#ifdef USE_OPENGLES
+    if (mVboMode == VboStreamMode::Ring || mVboMode == VboStreamMode::RingUnsync ||
+        mVboMode == VboStreamMode::Persistent) {
+        // One Run = one StartFrame call. Size the arena from the real bytes
+        // observed per Run (2x: one Run in flight + headroom).
+        mLastRunBytes = mRunBytes;
+        if (mRunBytes > mPeakRunBytes) {
+            mPeakRunBytes = mRunBytes;
+            if (BananaFast3dDiag::Enabled()) BananaFast3dDiag::RecordPeakRunBytes(mPeakRunBytes);
+        }
+        mRunBytes = 0;
+        mDesiredCapacity = BananaAlignUp(std::max(kBananaInitialStreamCapacity, mPeakRunBytes * 2), 16);
+
+        PollStreamFences();
+        // Fence created at a Run boundary covers every write made by the Run
+        // that just finished; never created in the middle of a draw.
+        if (mOpenglVbo != 0 && mStreamOffset > mFencedOffset) {
+            GLsync sync = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+            if (sync != nullptr) {
+                mStreamFenceMarks.push_back({ sync, mStreamOffset });
+                mFencedOffset = mStreamOffset;
+                if (BananaFast3dDiag::Enabled()) BananaFast3dDiag::RecordFenceCreate();
+            }
+        }
+    }
+#endif
     if (BananaFast3dDiag::Enabled()) {
 #ifdef USE_OPENGLES
         PollGpuTimers();
