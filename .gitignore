@@ -461,3 +461,22 @@ soh/properties.h
 /clang-format
 /clang-format.exe
 *.o2r
+
+# BananaOS RG DS port: local build inputs and outputs (never publish)
+*.elf
+*.o2r
+*.otr
+*.img.gz
+*.sav
+*.srm
+*.z64
+*.n64
+*.v64
+/bananaos/sysroot-deps/
+/deps/
+/build-arm64*/
+/dist/
+.env
+.env.*
+*.pem
+*.key

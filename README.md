@@ -1,3 +1,46 @@
+# Shipwright — BananaOS RG DS / RG DS Plus port
+
+This is a fork of [HarbourMasters/Shipwright](https://github.com/HarbourMasters/Shipwright)
+for Anbernic RG DS / RG DS Plus handhelds running BananaOS (AArch64 / Cortex-A55,
+OpenGL ES, stacked dual panels). It keeps the upstream decompilation and
+enhancement tree, vendors `libultraship` (Kenix3/libultraship `da6daf1`) with the
+BananaOS Fast3D, panel-compositing, diagnostics and vertex-streaming changes, and
+produces a standalone `soh.elf` in CI.
+
+**What this repository contains:** source code, asset YAML, build scripts and CI
+configuration only. It does **not** contain a ROM dump, `.otr`/`.o2r` game
+archives, save files, firmware images, firmware-provided EGL/GLES/SDL libraries,
+a cross toolchain, or any credentials. Those must be supplied by the player on
+the device from their own legally acquired copy of the game.
+
+## Building / downloading the ARM64 ELF
+
+`.github/workflows/build-arm64.yml` builds the ELF on a public GitHub-hosted
+AArch64 runner from public package sources. It runs on pushes and pull requests
+against `main` and can also be started manually (`workflow_dispatch`).
+
+The artifact `soh-bananaos-rgds-aarch64` contains:
+
+* `soh.elf` — AArch64 (little-endian, 64-bit) executable;
+* `SHA256SUMS` — checksum of that ELF;
+* `elf-info.txt` — `file` output used by the CI verification step.
+
+The workflow builds only the `soh` target; no ROM or OTR/O2R extraction is
+involved. At runtime the port expects the BananaOS system libraries (SDL2, EGL,
+GLESv2) and a legally extracted OTR/O2R set placed next to the executable.
+
+Optional runtime gates used by this port (set as environment variables):
+`SOH_BANANA_PANELS=stack`, `SOH_BANANA_VBO_MODE` (`baseline`, `map`, `ring`,
+`ring-unsync`, `persistent`), `SOH_BANANA_DIAG=1`, `SOH_BANANA_PROFILE=2`.
+
+## Credits and licensing
+
+Upstream credits and asset licensing are preserved in `CREDITS.md`,
+`ASSETS-LICENSE.md`, `docs/CREDITS.md` and `THIRD_PARTY_NOTICES.md`. No
+third-party binary library is redistributed from this repository.
+
+---
+
 ![Ship of Harkinian](docs/shiptitle.darkmode.png#gh-dark-mode-only)
 ![Ship of Harkinian](docs/shiptitle.lightmode.png#gh-light-mode-only)
 
