@@ -1698,7 +1698,7 @@ void RandomizerOnVanillaBehaviorHandler(GIVanillaBehavior id, bool* should, va_l
         }
         case VB_OFFER_BLUE_POTION: {
             *should |= RAND_GET_OPTION(RSK_SHUFFLE_ADULT_TRADE).Is(RO_GENERIC_OFF) &&
-                       INV_CONTENT(ITEM_CLAIM_CHECK) == ITEM_CLAIM_CHECK;
+                       (RAND_GET_OPTION(RSK_EARLY_GRANNYS_SHOP) || INV_CONTENT(ITEM_CLAIM_CHECK) == ITEM_CLAIM_CHECK);
             break;
         }
         case VB_OKARINA_TAG_COMPLETE: {
@@ -1911,6 +1911,9 @@ void RandomizerOnVanillaBehaviorHandler(GIVanillaBehavior id, bool* should, va_l
                 (item == ITEM_BOMBCHU && Flags_GetRandomizerInf(RAND_INF_HAS_INFINITE_BOMBCHUS) &&
                  gPlayState->bombchuBowlingStatus < 1)) {
                 *should = false;
+            }
+            if (item == ITEM_NAYRUS_LOVE) {
+                *should = RAND_GET_OPTION(RSK_NAYRUS_LOVE_USES).Get() > 0;
             }
             break;
         }

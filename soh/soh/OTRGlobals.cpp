@@ -1477,7 +1477,6 @@ std::unordered_map<ItemID, GetItemID> ItemIDtoGetItemIDMap{
     { ITEM_STICK_UPGRADE_30, GI_STICK_UPGRADE_30 },
     { ITEM_STONE_OF_AGONY, GI_STONE_OF_AGONY },
     { ITEM_SWORD_BGS, GI_SWORD_BGS },
-    { ITEM_SWORD_BGS, GI_SWORD_KNIFE },
     { ITEM_SWORD_BROKEN, GI_SWORD_BROKEN },
     { ITEM_SWORD_KOKIRI, GI_SWORD_KOKIRI },
     { ITEM_TUNIC_GORON, GI_TUNIC_GORON },
@@ -2014,6 +2013,10 @@ void RunCommands(Gfx* Commands, int time, int step, int denom, int count, int or
                     Milliseconds(NativeFrameClock::now() - interpolationStart).count();
             }
         }
+        // Upstream develop: ribbon and skinned vertices are shared by every
+        // displayed frame, so re-blend them before each draw run.
+        FrameInterpolation_UpdateRibbonHeads(intp->mInterpolationT);
+        FrameInterpolation_UpdateSkinnedVertices(intp->mInterpolationT);
         const auto drawStart = collectAdaptiveProfile ? NativeFrameClock::now() : NativeFrameClock::time_point{};
         const bool drawSucceeded =
             wnd->DrawAndRunGraphicsCommands(Commands, interpolate ? interpolatedMatrices : originalMatrices);

@@ -1479,6 +1479,7 @@ void Play_Draw(PlayState* play) {
         if ((HREG(80) != 10) || (HREG(90) & 1)) {
             Environment_DrawSkyboxFilters(play);
         }
+        GameInteractor_ExecuteOnPlayDrawAfterSkyboxFilters();
 
         if ((HREG(80) != 10) || (HREG(90) & 4)) {
             Environment_UpdateLightningStrike(play);

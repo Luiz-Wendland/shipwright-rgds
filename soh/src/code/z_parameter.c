@@ -1834,6 +1834,9 @@ u8 Return_Item(u8 itemID, ModIndex modId, ItemID returnItem) {
     }
 
     GetItemID getItemID = RetrieveGetItemIDFromItemID(itemID);
+    if (getItemID == GI_SWORD_BGS && !gSaveContext.bgsFlag) {
+        getItemID = GI_SWORD_KNIFE;
+    }
     if (getItemID != GI_MAX) {
         // Vanilla ItemID with an associated GetItemID
         return Return_Item_Entry(ItemTable_RetrieveEntry(modId, getItemID), returnItem);
@@ -4903,7 +4906,9 @@ void Interface_DrawAmmoCount(PlayState* play, s16 button, s16 alpha) {
             i = ITEM_BOW;
         }
 
-        ammo = AMMO(i);
+        if (GameInteractor_Should(VB_OVERRIDE_AMMO_COUNT, true, &i, &ammo)) {
+            ammo = AMMO(i);
+        }
 
         gDPPipeSync(OVERLAY_DISP++);
 
