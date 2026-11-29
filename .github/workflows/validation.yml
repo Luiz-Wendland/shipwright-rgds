@@ -20,7 +20,9 @@ jobs:
           persist-credentials: false
       - name: Verify the commit and public resources
         run: |
-          git diff --check HEAD^ HEAD
+          # libultraship/ is vendored upstream source kept byte-for-byte;
+          # its historical whitespace is not part of this fork's checks.
+          git diff --check HEAD^ HEAD -- . ':(exclude)libultraship'
           python3 -m json.tool docs/supportedHashes.json >/dev/null
           bash -n scripts/check-whitespace.sh
           bash -n scripts/lint-json.sh
