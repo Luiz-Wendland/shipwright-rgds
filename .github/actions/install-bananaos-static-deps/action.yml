@@ -1,0 +1,13 @@
+name: 'Build BananaOS AArch64 static dependencies'
+description: >-
+  Builds libzip, SDL2_net, zlib, bzip2, ogg/vorbis/opusfile, tinyxml2 and
+  friends as static AArch64 libraries from public sources so the final ELF
+  only needs the shared libraries actually present on BananaOS.
+runs:
+  using: composite
+  steps:
+    - name: Build static dependencies
+      shell: bash
+      run: |
+        bash "$GITHUB_WORKSPACE/linux-build-deps/build-bananaos-static-deps.sh" \
+          "$GITHUB_WORKSPACE/banana-static-deps"
