@@ -70,8 +70,11 @@ set(ENV{PKG_CONFIG_SYSROOT_DIR} "${BANANA_STATIC_DEPS}")
 set(ENV{PKG_CONFIG_LIBDIR}
     "${BANANA_STATIC_DEPS}/lib/pkgconfig:${BANANA_STATIC_DEPS}/share/pkgconfig:${BANANA_BOOTLIN_SYSROOT}/usr/lib/pkgconfig")
 
-set(CMAKE_C_FLAGS_INIT "-mcpu=cortex-a55 -O2 --sysroot=${BANANA_BOOTLIN_SYSROOT}")
-set(CMAKE_CXX_FLAGS_INIT "-mcpu=cortex-a55 -O2 --sysroot=${BANANA_BOOTLIN_SYSROOT}")
+# ImGui and other targets compile <GLES3/gl3.h> / <opusfile.h> without going
+# through FindOpenGL's include dirs; stage the cross-built/arch-independent
+# headers from the static prefix on every target compile. Never a host .so.
+set(CMAKE_C_FLAGS_INIT "-mcpu=cortex-a55 -O2 --sysroot=${BANANA_BOOTLIN_SYSROOT} -I${BANANA_STATIC_DEPS}/include")
+set(CMAKE_CXX_FLAGS_INIT "-mcpu=cortex-a55 -O2 --sysroot=${BANANA_BOOTLIN_SYSROOT} -I${BANANA_STATIC_DEPS}/include")
 # -rpath-link only resolves the device .so dependencies at link time; it does
 # not write RPATH/RUNPATH into soh.elf (CMAKE_SKIP_RPATH=ON as well).
 set(CMAKE_EXE_LINKER_FLAGS_INIT
