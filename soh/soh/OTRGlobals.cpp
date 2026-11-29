@@ -20,6 +20,7 @@
 #include <libultraship/bridge/gfxdebuggerbridge.h>
 #include <libultraship/bridge/windowbridge.h>
 #include <ship/Context.h>
+#include <ship/audio/BananaAudioDiag.h>
 #include <ship/resource/File.h>
 #include <ship/window/Window.h>
 #include <soh/GameVersions.h>
@@ -1075,6 +1076,19 @@ extern "C" int AudioPlayer_GetDesiredBuffered(void);
 std::unordered_map<std::string, ExtensionEntry> ExtensionCache;
 
 void OTRAudio_Thread() {
+    using Clock = std::chrono::steady_clock;
+    const char* profileSetting = std::getenv("SOH_BANANA_PROFILE");
+    const bool profile = profileSetting != nullptr &&
+                         (std::strcmp(profileSetting, "1") == 0 || std::strcmp(profileSetting, "2") == 0);
+    auto nextReport = Clock::now() + std::chrono::seconds(3);
+    int lowestQueue = std::numeric_limits<int>::max();
+    unsigned emptyQueues = 0;
+    unsigned updates = 0;
+    const bool audioDiag = Ship::BananaAudioDiag::Enabled();
+    uint64_t prevProduced = 0, prevQueued = 0, prevDiscarded = 0, prevDiscardedCalls = 0, prevPlayCalls = 0;
+    uint64_t consumedEstimate = 0;
+    int prevQueue = 0;
+
     while (audio.running) {
         {
             std::unique_lock<std::mutex> Lock(audio.mutex);
@@ -1097,6 +1111,50 @@ void OTRAudio_Thread() {
 #define NUM_AUDIO_CHANNELS 2
 
         int samples_left = AudioPlayer_Buffered();
+        if (profile) {
+            lowestQueue = std::min(lowestQueue, samples_left);
+            emptyQueues += samples_left == 0;
+            ++updates;
+            if (updates == 1) prevQueue = samples_left;
+            const auto now = Clock::now();
+            if (now >= nextReport) {
+                SPDLOG_INFO("Banana audio: min queue {} samples, empty {}/{} updates", lowestQueue, emptyQueues,
+                            updates);
+                if (audioDiag) {
+                    auto& counters = Ship::BananaAudioDiag::Store();
+                    const uint64_t produced = counters.producedFrames.load(std::memory_order_relaxed);
+                    const uint64_t queued = counters.queuedBytes.load(std::memory_order_relaxed);
+                    const uint64_t discarded = counters.discardedBytes.load(std::memory_order_relaxed);
+                    const uint64_t discardedCalls = counters.discardedCalls.load(std::memory_order_relaxed);
+                    const uint64_t playCalls = counters.playCalls.load(std::memory_order_relaxed);
+                    const int64_t producedDelta = static_cast<int64_t>(produced - prevProduced);
+                    const int64_t discardedFrames =
+                        static_cast<int64_t>(discarded - prevDiscarded) / (sizeof(int16_t) * NUM_AUDIO_CHANNELS);
+                    const int64_t consumed =
+                        static_cast<int64_t>(prevQueue) + producedDelta - discardedFrames - samples_left;
+                    if (consumed > 0) consumedEstimate += static_cast<uint64_t>(consumed);
+                    const uint64_t queuedDelta = queued - prevQueued;
+                    const uint64_t discardedDelta = discarded - prevDiscarded;
+                    const uint64_t discardedCallsDelta = discardedCalls - prevDiscardedCalls;
+                    const uint64_t playCallsDelta = playCalls - prevPlayCalls;
+                    prevProduced = produced;
+                    prevQueued = queued;
+                    prevDiscarded = discarded;
+                    prevDiscardedCalls = discardedCalls;
+                    prevPlayCalls = playCalls;
+                    prevQueue = samples_left;
+                    SPDLOG_INFO("Banana audio counters (3s): produced {} frames, queued {} bytes ({} play calls), "
+                                "discarded {} bytes/{} calls (full-buffer guard, NOT underrun evidence), "
+                                "consumed~{} frames from queue delta; queue obs min {} samples, empty {}/{} updates",
+                                producedDelta, queuedDelta, playCallsDelta, discardedDelta, discardedCallsDelta,
+                                consumedEstimate, lowestQueue, emptyQueues, updates);
+                }
+                nextReport = now + std::chrono::seconds(3);
+                lowestQueue = std::numeric_limits<int>::max();
+                emptyQueues = 0;
+                updates = 0;
+            }
+        }
         u32 num_audio_samples = samples_left < AudioPlayer_GetDesiredBuffered() ? SAMPLES_HIGH : SAMPLES_LOW;
 
         // 3 is the maximum authentic frame divisor.
@@ -1108,6 +1166,10 @@ void OTRAudio_Thread() {
 
         AudioPlayer_Play((u8*)audio_buffer,
                          num_audio_samples * (sizeof(int16_t) * NUM_AUDIO_CHANNELS * AUDIO_FRAMES_PER_UPDATE));
+        if (audioDiag) {
+            Ship::BananaAudioDiag::Store().producedFrames.fetch_add(
+                static_cast<uint64_t>(num_audio_samples) * AUDIO_FRAMES_PER_UPDATE, std::memory_order_relaxed);
+        }
 
         audio.processing = false;
         audio.cv_from_thread.notify_one();
