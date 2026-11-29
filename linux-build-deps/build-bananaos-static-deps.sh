@@ -114,14 +114,18 @@ cmake_build() {
 # target ELF on an x86_64 runner.
 # ---------------------------------------------------------------------------
 RUNTIME_DIR="$PREFIX/runtime/usr"
+# unsquashfs recreates the archive's leading "usr/" under -d, so the extraction
+# destination must be the parent of RUNTIME_DIR, otherwise the libraries land
+# in runtime/usr/usr/lib and the checks below (and the CMake toolchain) fail.
+SDL_SDK_ROOT="${RUNTIME_DIR%/usr}"
 if [[ ! -f "$RUNTIME_DIR/lib/libSDL2-2.0.so.0" || ! -f "$RUNTIME_DIR/lib/libGLESv2.so.2" ]]; then
     fetch "banana-rgds-plus.img.gz" "$FIRMWARE_URL" "$FIRMWARE_SHA256"
     card="$(mktemp "${TMPDIR:-/tmp}/soh-banana-firmware.XXXXXX")"
     trap 'rm -f -- "$card"' EXIT
     gzip -dc "$SRC_DIR/banana-rgds-plus.img.gz" | cp --sparse=always /dev/stdin "$card"
     offset="$(sfdisk -J "$card" | python3 -c 'import json,sys; t=json.load(sys.stdin)["partitiontable"]; print(t["partitions"][1]["start"]*t["sectorsize"])')"
-    mkdir -p "$RUNTIME_DIR"
-    unsquashfs -f -no-progress -o "$offset" -d "$RUNTIME_DIR" "$card" \
+    mkdir -p "$SDL_SDK_ROOT"
+    unsquashfs -f -no-progress -o "$offset" -d "$SDL_SDK_ROOT" "$card" \
         'usr/lib/libSDL2-2.0.so*' 'usr/lib/libSDL2.so' \
         'usr/lib/libEGL.so*' 'usr/lib/libGLESv2.so*' \
         'usr/lib/libgallium-25.0.7.so' 'usr/lib/libgbm.so*' \
