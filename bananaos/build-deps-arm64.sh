@@ -2,15 +2,16 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
-TOOLCHAIN="$SCRIPT_DIR/toolchain-aarch64-bananaos.cmake"
-PREFIX="$SCRIPT_DIR/sysroot-deps"
-SRC_DIR="/tmp/soh-deps-src"
-BUILD_DIR="/tmp/soh-deps-build"
-JOBS="$(nproc)"
+: "${BANANA_TOOLCHAIN_BIN:?Set BANANA_TOOLCHAIN_BIN to the directory with aarch64-linux-* tools}"
+TOOLCHAIN="${BANANA_TOOLCHAIN_FILE:-$SCRIPT_DIR/toolchain-aarch64-bananaos.cmake}"
+PREFIX="${SOH_DEPS_PREFIX:-$SCRIPT_DIR/sysroot-deps}"
+SRC_DIR="${SOH_DEPS_SRC_DIR:-${TMPDIR:-/tmp}/soh-deps-src}"
+BUILD_DIR="${SOH_DEPS_BUILD_DIR:-${TMPDIR:-/tmp}/soh-deps-build}"
+JOBS="${SOH_JOBS:-$(nproc)}"
 
 mkdir -p "$PREFIX" "$SRC_DIR" "$BUILD_DIR"
 
-export PATH="$HOME/dev/banana-native-ports/build/bootlin/bin:$PATH"
+export PATH="$BANANA_TOOLCHAIN_BIN:$PATH"
 export CC="aarch64-linux-gcc"
 export CXX="aarch64-linux-g++"
 export AR="aarch64-linux-ar"

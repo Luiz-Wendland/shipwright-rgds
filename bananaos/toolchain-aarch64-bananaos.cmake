@@ -3,7 +3,16 @@
 set(CMAKE_SYSTEM_NAME Linux)
 set(CMAKE_SYSTEM_PROCESSOR aarch64)
 
-set(BANANA_SDK_ROOT "$HOME/dev/banana-native-ports/build")
+# BANANA_SDK_ROOT must point at a local build of banana-native-ports; it is
+# deliberately not defaulted to a personal home-directory path.
+if(NOT DEFINED BANANA_SDK_ROOT AND DEFINED ENV{BANANA_SDK_ROOT})
+    set(BANANA_SDK_ROOT "$ENV{BANANA_SDK_ROOT}" CACHE PATH "BananaOS native ports build directory")
+endif()
+if(NOT DEFINED BANANA_SDK_ROOT OR BANANA_SDK_ROOT STREQUAL "")
+    message(FATAL_ERROR
+        "Set BANANA_SDK_ROOT (env or -D) to the banana-native-ports build directory "
+        "before using this toolchain file.")
+endif()
 set(BANANA_BOOTLIN_ROOT "${BANANA_SDK_ROOT}/bootlin")
 set(BANANA_SDL_SDK "${BANANA_SDK_ROOT}/sdl-sdk")
 set(BANANA_DEPS_PREFIX "${CMAKE_CURRENT_LIST_DIR}/sysroot-deps")

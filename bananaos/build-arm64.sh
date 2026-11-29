@@ -6,13 +6,14 @@ REPO_DIR="$(cd -- "$SCRIPT_DIR/.." && pwd)"
 BUILD_DIR="${SOH_BUILD_DIR:-$REPO_DIR/build-arm64}"
 DIST_DIR="${SOH_DIST_DIR:-$REPO_DIR/dist/SoH}"
 ASSETS_DIR="${SOH_ASSETS_DIR:-$REPO_DIR/../soh-rgds-assets}"
-SDK_DIR="$REPO_DIR/../banana-native-ports"
-SDL_LIB_DIR="$SDK_DIR/build/sdl-sdk/runtime/usr/lib"
+SDK_DIR="${BANANA_SDK_DIR:-$REPO_DIR/../banana-native-ports}"
+SDL_LIB_DIR="${BANANA_SDL_LIB_DIR:-$SDK_DIR/build/sdl-sdk/runtime/usr/lib}"
 RUNTIME_DIR="$SCRIPT_DIR/sysroot-deps/lib-runtime"
 RUNTIME_LIB_DIR="$RUNTIME_DIR/usr/lib"
 GL_HEADER_SOURCE="${BANANA_GL_HEADERS:-/usr/include}"
 GL_HEADERS="$SCRIPT_DIR/sysroot-deps/include"
-FIRMWARE="$SDK_DIR/images/banana-rgds-plus.img.gz"
+FIRMWARE="${BANANA_FIRMWARE_IMAGE:-$SDK_DIR/images/banana-rgds-plus.img.gz}"
+STRIP="${BANANA_STRIP:-$SDK_DIR/build/bootlin/bin/aarch64-linux-strip}"
 
 for asset in oot.o2r soh.o2r; do
     if [[ ! -s "$ASSETS_DIR/$asset" ]]; then
@@ -82,7 +83,7 @@ cmake --build "$BUILD_DIR" --target soh -j"${SOH_JOBS:-$(nproc)}"
 
 mkdir -p "$DIST_DIR/soh/lib"
 cp -f "$BUILD_DIR/soh/soh.elf" "$DIST_DIR/soh/soh.elf"
-"$SDK_DIR/build/bootlin/bin/aarch64-linux-strip" "$DIST_DIR/soh/soh.elf"
+"$STRIP" "$DIST_DIR/soh/soh.elf"
 cp -f "$SCRIPT_DIR/SoH.sh" "$DIST_DIR/SoH.sh"
 chmod +x "$DIST_DIR/SoH.sh" "$DIST_DIR/soh/soh.elf"
 
