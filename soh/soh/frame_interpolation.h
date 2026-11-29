@@ -6,7 +6,7 @@
 
 #include <unordered_map>
 
-std::unordered_map<Mtx*, MtxF> FrameInterpolation_Interpolate(float step);
+void FrameInterpolation_Interpolate(float step, std::unordered_map<Mtx*, MtxF>& replacements);
 
 extern "C" {
 
