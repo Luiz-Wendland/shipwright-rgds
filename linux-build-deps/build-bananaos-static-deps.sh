@@ -106,7 +106,9 @@ if [[ ! -f "$PREFIX/lib/libvorbis.a" ]]; then
     tar -xzf "$SRC_DIR/libvorbis-1.3.7.tar.gz" -C "$BUILD_DIR"
     sed -i 's/cmake_minimum_required(VERSION 2.8.12)/cmake_minimum_required(VERSION 3.5)/' \
         "$BUILD_DIR/libvorbis-1.3.7/CMakeLists.txt"
-    cmake_build "libvorbis" "$BUILD_DIR/libvorbis-1.3.7" -DBUILD_SHARED_LIBS=OFF
+    cmake_build "libvorbis" "$BUILD_DIR/libvorbis-1.3.7" \
+        -DBUILD_SHARED_LIBS=OFF \
+        -DOGG_INCLUDE_DIR="$PREFIX/include" -DOGG_LIBRARY="$PREFIX/lib/libogg.a"
     rm -f "$PREFIX"/lib/libvorbis*.so*
 fi
 
@@ -169,6 +171,20 @@ if [[ ! -f "$PREFIX/lib/libSDL2_net.a" ]]; then
     rm -f "$PREFIX"/lib/libSDL2_net.so*
     install -Dm644 "$BUILD_DIR/SDL2_net-2.2.0/SDL_net.h" \
         "$PREFIX/include/SDL2/SDL_net.h"
+fi
+
+# Upstream SDL2_net 2.2.0 installs only SDL2_net::SDL2_net-static, but
+# soh/CMakeLists.txt links SDL2_net::SDL2_net. Add the alias (same fix as the
+# functional local port) and keep it idempotent.
+SDL2_NET_CONFIG="$PREFIX/lib/cmake/SDL2_net/SDL2_netConfig.cmake"
+if [[ -f "$SDL2_NET_CONFIG" ]] && \
+   ! grep -q 'SDL2_net::SDL2_net ALIAS' "$SDL2_NET_CONFIG"; then
+    cat >> "$SDL2_NET_CONFIG" <<'EOF'
+
+if(TARGET SDL2_net::SDL2_net-static AND NOT TARGET SDL2_net::SDL2_net)
+    add_library(SDL2_net::SDL2_net ALIAS SDL2_net::SDL2_net-static)
+endif()
+EOF
 fi
 
 # 10. libpng (static; used by asset tooling, not needed as a runtime .so)
