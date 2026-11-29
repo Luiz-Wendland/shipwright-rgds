@@ -44,6 +44,9 @@ jobs:
         run: sudo apt-get remove -y libtinyxml2-dev || true
       - uses: ./.github/actions/install-tinyxml2
 
+      # Ubuntu 22.04 ships SDL2_net without a CMake package config.
+      - uses: ./.github/actions/install-sdl2-net
+
       - name: Configure (OpenGL ES, Release)
         run: |
           cmake --no-warn-unused-cli -S . -B build-arm64 -G Ninja \
