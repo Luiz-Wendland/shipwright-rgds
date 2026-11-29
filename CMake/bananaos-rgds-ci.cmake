@@ -92,3 +92,8 @@ set(OPENGL_GLES3_INCLUDE_DIR "${BANANA_STATIC_DEPS}/include" CACHE PATH "GLES3 i
 set(OPENGL_egl_LIBRARY "${BANANA_RUNTIME_LIB}/libEGL.so.1" CACHE FILEPATH "EGL library")
 set(OPENGL_gles2_LIBRARY "${BANANA_RUNTIME_LIB}/libGLESv2.so.2" CACHE FILEPATH "GLESv2 library")
 set(OPENGL_GLESv2_LIBRARY "${OPENGL_gles2_LIBRARY}" CACHE FILEPATH "GLESv2 library")
+
+# opusfile installs opusfile.h under include/opus. FindOpusFile.cmake's built-in
+# hint (/usr/include/opus) is re-rooted by CMAKE_FIND_ROOT_PATH and never sees
+# the static prefix, so point it at the cross-built header explicitly.
+set(OPUSFILE_INCLUDE_DIR "${BANANA_STATIC_DEPS}/include/opus" CACHE PATH "opusfile include dir")
