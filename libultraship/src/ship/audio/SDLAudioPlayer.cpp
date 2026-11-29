@@ -1,4 +1,5 @@
 #include "ship/audio/SDLAudioPlayer.h"
+#include "ship/audio/BananaAudioDiag.h"
 #include <spdlog/spdlog.h>
 
 namespace Ship {
@@ -54,9 +55,17 @@ int SDLAudioPlayer::Buffered() {
 }
 
 void SDLAudioPlayer::DoPlay(const uint8_t* buf, size_t len) {
+    const bool diag = BananaAudioDiag::Enabled();
+    if (diag) ++BananaAudioDiag::Store().playCalls;
     if (Buffered() < 6000) {
         // Don't fill the audio buffer too much in case this happens
         SDL_QueueAudio(mDevice, buf, len);
+        if (diag) BananaAudioDiag::Store().queuedBytes.fetch_add(len, std::memory_order_relaxed);
+    } else if (diag) {
+        // Existing full-buffer guard: this is a deliberate discard, not an
+        // underrun signal.
+        BananaAudioDiag::Store().discardedBytes.fetch_add(len, std::memory_order_relaxed);
+        ++BananaAudioDiag::Store().discardedCalls;
     }
 }
 } // namespace Ship

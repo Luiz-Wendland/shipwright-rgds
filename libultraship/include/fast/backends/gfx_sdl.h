@@ -50,7 +50,7 @@ class GfxWindowBackendSDL2 final : public GfxWindowBackend {
     void OnKeyup(int scancode) const;
     void OnMouseButtonDown(int btn) const;
     void OnMouseButtonUp(int btn) const;
-    void SyncFramerateWithTime() const;
+    void SyncFramerateWithTime(double* sleepMs = nullptr) const;
 
     SDL_Window* mWnd;
     SDL_Rect mCursorClip;

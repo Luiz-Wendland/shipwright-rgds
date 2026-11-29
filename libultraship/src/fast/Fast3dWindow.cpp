@@ -1,4 +1,5 @@
 #include "fast/Fast3dWindow.h"
+#include "fast/BananaUnifiedTelemetry.h"
 
 #include "ship/Context.h"
 #include "ship/config/Config.h"
@@ -15,9 +16,60 @@
 
 #include "fast/Fast3dGui.h"
 
+#include <algorithm>
+#include <chrono>
+#include <cstdlib>
+#include <cstring>
 #include <fstream>
 
 namespace Fast {
+
+namespace {
+
+using FrameClock = std::chrono::steady_clock;
+
+struct FrameTiming {
+    FrameClock::time_point windowStart = FrameClock::now();
+    int target = 0;
+    uint32_t width = 0;
+    uint32_t height = 0;
+    unsigned frames = 0;
+    double renderMs = 0;
+    double compositeMs = 0;
+    double endFrameMs = 0;
+    double longestFrameMs = 0;
+
+    void Record(FrameClock::time_point start, FrameClock::time_point rendered, FrameClock::time_point composited,
+                FrameClock::time_point presented, uint32_t renderWidth, uint32_t renderHeight, int targetFps) {
+        using Milliseconds = std::chrono::duration<double, std::milli>;
+        if (target != targetFps || width != renderWidth || height != renderHeight) {
+            *this = FrameTiming{ .windowStart = start, .target = targetFps, .width = renderWidth,
+                                 .height = renderHeight };
+        }
+        ++frames;
+        renderMs += Milliseconds(rendered - start).count();
+        compositeMs += Milliseconds(composited - rendered).count();
+        endFrameMs += Milliseconds(presented - composited).count();
+        longestFrameMs = std::max(longestFrameMs, Milliseconds(presented - start).count());
+        const double elapsed = Milliseconds(presented - windowStart).count();
+        if (elapsed < 3000) {
+            return;
+        }
+        const auto emissionBucket =
+            std::chrono::duration_cast<std::chrono::seconds>(presented.time_since_epoch()).count() / 3;
+        SPDLOG_INFO("Banana draw emission_bucket {} (independent aggregate; not aligned with other reports), "
+                    "interval_ms {:.1f}: successful DrawAndRun calls {} (not confirmed presentations), "
+                    "{:.1f}/{} draw calls/s, {}x{}, render-stage [after IsFrameReady..after Interpreter::Run] "
+                    "{:.2f} ms, composition-stage [after Run..before Interpreter::EndFrame] {:.2f} ms, "
+                    "EndFrame-call [entry..return] {:.2f} ms (RAPI EndFrame + swap/pacing + FinishRender; "
+                    "not a confirmed flip), max call {:.2f} ms",
+                    emissionBucket, elapsed, frames, frames * 1000.0 / elapsed, targetFps, renderWidth, renderHeight,
+                    renderMs / frames, compositeMs / frames, endFrameMs / frames, longestFrameMs);
+        *this = FrameTiming{ .windowStart = presented, .target = target, .width = width, .height = height };
+    }
+};
+
+} // namespace
 
 extern void GfxSetInstance(std::shared_ptr<Interpreter> gfx);
 
@@ -201,6 +253,15 @@ bool Fast3dWindow::DrawAndRunGraphicsCommands(Gfx* commands, const std::unordere
         return false;
     }
 
+    static const bool profile = [] {
+        const char* setting = std::getenv("SOH_BANANA_PROFILE");
+        // Level 1 is the existing frame/pacing profiler. Level 2 adds finer
+        // Fast3D/GLES instrumentation in the interpreter and GL backend.
+        return !BananaUnifiedTelemetry::Enabled() && setting != nullptr &&
+               (std::strcmp(setting, "1") == 0 || std::strcmp(setting, "2") == 0);
+    }();
+    const bool unified = BananaUnifiedTelemetry::Enabled();
+    const auto start = (profile || unified) ? FrameClock::now() : FrameClock::time_point{};
     auto gui = wnd->GetGui();
     // Setup mouse state manager
     wnd->GetMouseStateManager()->StartFrame();

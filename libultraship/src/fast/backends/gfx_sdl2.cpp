@@ -2,6 +2,8 @@
 
 #include <stdio.h>
 
+#include <chrono>
+
 #include "fast/Fast3dWindow.h"
 
 #ifdef __MINGW32__
@@ -15,6 +17,7 @@
 #include "ship/controller/controldeck/ControlDeck.h"
 #include "ship/window/FileDropMgr.h"
 #include "fast/backends/gfx_sdl.h"
+#include "fast/BananaUnifiedTelemetry.h"
 
 #ifdef __OpenBSD__
 #include <sys/sysctl.h>
@@ -53,6 +56,58 @@ LONG_PTR SDL_WndProc;
 #endif
 
 namespace Fast {
+
+namespace {
+
+bool IsBananaStackedVideo() {
+    const char* panels = SDL_getenv("SDL_BANANA_PANELS");
+    return panels != nullptr && SDL_strcmp(panels, "stack") == 0;
+}
+
+int SwapInterval(bool vsync) {
+    const char* overrideInterval = SDL_getenv("SOH_BANANA_EGL_INTERVAL");
+    if (IsBananaStackedVideo() && overrideInterval != nullptr &&
+        (SDL_strcmp(overrideInterval, "0") == 0 || SDL_strcmp(overrideInterval, "1") == 0)) {
+        return overrideInterval[0] - '0';
+    }
+    return vsync ? 1 : 0;
+}
+
+using SwapClock = std::chrono::steady_clock;
+
+struct SwapTiming {
+    SwapClock::time_point lastReport;
+    unsigned frames = 0;
+    unsigned softwareSleepCalls = 0;
+    double limiterMs = 0;
+    double softwareSleepMs = 0;
+    double sdlSwapMs = 0;
+
+    void Sample(SwapClock::time_point start, SwapClock::time_point paced, SwapClock::time_point presented,
+                bool drmPacing, double sleepMs) {
+        using Milliseconds = std::chrono::duration<double, std::milli>;
+        ++frames;
+        limiterMs += Milliseconds(paced - start).count();
+        softwareSleepCalls += sleepMs > 0;
+        softwareSleepMs += sleepMs;
+        sdlSwapMs += Milliseconds(presented - paced).count();
+        if (presented - lastReport >= std::chrono::seconds(3)) {
+            const auto emissionBucket =
+                std::chrono::duration_cast<std::chrono::seconds>(presented.time_since_epoch()).count() / 3;
+            SPDLOG_INFO("Banana swap emission_bucket {} (independent aggregate; not aligned with other reports): "
+                        "{} pacing, SDL swap calls {} (not confirmed flips), limiter-call {:.2f} ms/swap, "
+                        "SDL sleep {} calls, {:.2f} ms/swap ({:.2f} ms/sleep), SDL_GL_SwapWindow "
+                        "{:.2f} ms/swap",
+                        emissionBucket, drmPacing ? "DRM" : "software", frames, limiterMs / frames,
+                        softwareSleepCalls, softwareSleepMs / frames,
+                        softwareSleepCalls ? softwareSleepMs / softwareSleepCalls : 0.0, sdlSwapMs / frames);
+            *this = SwapTiming{ presented };
+        }
+    }
+};
+
+} // namespace
+
 const SDL_Scancode lus_to_sdl_table[] = {
     SDL_SCANCODE_UNKNOWN,
     SDL_SCANCODE_ESCAPE,
@@ -705,7 +760,7 @@ static uint64_t qpc_to_100ns(uint64_t qpc) {
     return qpc / qpc_freq * _100NANOSECONDS_IN_SECOND + qpc % qpc_freq * _100NANOSECONDS_IN_SECOND / qpc_freq;
 }
 
-void GfxWindowBackendSDL2::SyncFramerateWithTime() const {
+void GfxWindowBackendSDL2::SyncFramerateWithTime(double* sleepMs) const {
     uint64_t t = qpc_to_100ns(SDL_GetPerformanceCounter());
 
     const int64_t next = previous_time + 10 * FRAME_INTERVAL_US_NUMERATOR / FRAME_INTERVAL_US_DENOMINATOR;
@@ -720,6 +775,7 @@ void GfxWindowBackendSDL2::SyncFramerateWithTime() const {
     left -= mBsdTick * 10;
 #endif
     if (left > 0) {
+        const auto sleepStart = sleepMs != nullptr ? SwapClock::now() : SwapClock::time_point{};
 #ifndef _WIN32
         const timespec spec = { 0, left * 100 };
         nanosleep(&spec, nullptr);
@@ -730,6 +786,9 @@ void GfxWindowBackendSDL2::SyncFramerateWithTime() const {
         SetWaitableTimer(mTimer, &li, 0, nullptr, nullptr, false);
         WaitForSingleObject(mTimer, INFINITE);
 #endif
+        if (sleepMs != nullptr) {
+            *sleepMs += std::chrono::duration<double, std::milli>(SwapClock::now() - sleepStart).count();
+        }
     }
 
     t = qpc_to_100ns(SDL_GetPerformanceCounter());

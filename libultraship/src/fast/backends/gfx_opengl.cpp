@@ -19,6 +19,7 @@
 #endif
 
 #include "fast/backends/gfx_opengl.h"
+#include "fast/BananaFast3dDiag.h"
 #include "ship/window/gui/Gui.h"
 #include <prism/processor.h>
 #include <fstream>
@@ -28,6 +29,16 @@
 #include "ship/config/ConsoleVariable.h"
 
 namespace Fast {
+
+namespace Diag = BananaFast3dDiag;
+
+#ifdef USE_OPENGLES
+// GL_EXT_disjoint_timer_query tokens; GLES3 core query calls accept them.
+// Defined locally so the build does not depend on gl2ext.h being included.
+static constexpr GLenum kBananaTimeElapsedExt = 0x88BF;
+static constexpr GLenum kBananaGpuDisjointExt = 0x8FBB;
+#endif
+
 int GfxRenderingAPIOGL::GetMaxTextureSize() {
     GLint max_texture_size;
     glGetIntegerv(GL_MAX_TEXTURE_SIZE, &max_texture_size);
@@ -95,7 +106,14 @@ void GfxRenderingAPIOGL::LoadShader(ShaderProgram* new_prg) {
         VertexArraySetAttribs(new_prg);
         mLastLoadedShader = new_prg;
     }
+    const auto t1 = diag ? Diag::Clock::now() : Diag::Clock::time_point{};
     SetUniforms(new_prg);
+    if (diag) {
+        const bool sampled = (mFrameCount % Diag::PhaseSampleEvery()) == 0;
+        Diag::RecordAttribs(Diag::Milli(t1 - t0).count(), sampled);
+        Diag::RecordShaderUniforms(Diag::Milli(Diag::Clock::now() - t1).count(), sampled);
+        Diag::AddClockReads(3);
+    }
 }
 
 #define RAND_NOISE "((random(vec3(floor(gl_FragCoord.xy * noise_scale), float(frame_count))) + 1.0) / 2.0)"
@@ -651,6 +669,14 @@ void GfxRenderingAPIOGL::SetUseAlpha(bool use_alpha) {
 }
 
 void GfxRenderingAPIOGL::DrawTriangles(float buf_vbo[], size_t buf_vbo_len, size_t buf_vbo_num_tris) {
+    const bool diag = Diag::Enabled();
+    // Cheap integer counters run on every draw; clock reads/fingerprints run 1/N.
+    const bool sampled = diag && ((++mDiagDrawCounter % Diag::PhaseSampleEvery()) == 0);
+    using Clock = Diag::Clock;
+    using Milli = Diag::Milli;
+    const auto stamp = [](bool take) { return take ? Clock::now() : Clock::time_point{}; };
+
+    const auto t0 = stamp(sampled);
     if (mCurrentDepthTest != mLastDepthTest || mCurrentDepthMask != mLastDepthMask) {
         mLastDepthTest = mCurrentDepthTest;
         mLastDepthMask = mCurrentDepthMask;
@@ -700,11 +726,137 @@ void GfxRenderingAPIOGL::DrawTriangles(float buf_vbo[], size_t buf_vbo_len, size
         }
     }
 
+    const auto t1 = stamp(sampled);
     SetPerDrawUniforms();
+    const auto t2 = stamp(sampled);
 
-    // printf("flushing %d tris\n", buf_vbo_num_tris);
-    glBufferData(GL_ARRAY_BUFFER, sizeof(float) * buf_vbo_len, buf_vbo, GL_STREAM_DRAW);
+    const size_t bytes = sizeof(float) * buf_vbo_len;
+    bool uploaded = false;
+    bool usedMap = false;
+    unsigned bufferDataCalls = 0;
+    unsigned reallocs = 0;
+    double vertexPrepMs = 0.0;
+    double uploadMs = 0.0;
+    unsigned extraStamps = 0;
+#ifdef USE_OPENGLES
+    if (mMapVertexBuffer) {
+        if (bytes > mVertexBufferCapacity) {
+            const auto orphanStart = stamp(sampled);
+            glBufferData(GL_ARRAY_BUFFER, bytes, nullptr, GL_STREAM_DRAW);
+            if (sampled) {
+                uploadMs += Milli(Clock::now() - orphanStart).count();
+                ++extraStamps;
+            }
+            mVertexBufferCapacity = bytes;
+            ++reallocs;
+            ++bufferDataCalls;
+        }
+        const auto mapStart = stamp(sampled);
+        void* destination = glMapBufferRange(GL_ARRAY_BUFFER, 0, bytes, GL_MAP_WRITE_BIT | GL_MAP_INVALIDATE_BUFFER_BIT);
+        if (destination != nullptr) {
+            std::memcpy(destination, buf_vbo, bytes);
+            if (sampled) {
+                vertexPrepMs += Milli(Clock::now() - mapStart).count();
+                ++extraStamps;
+            }
+            const auto unmapStart = stamp(sampled);
+            uploaded = glUnmapBuffer(GL_ARRAY_BUFFER) == GL_TRUE;
+            if (sampled) {
+                uploadMs += Milli(Clock::now() - unmapStart).count();
+                ++extraStamps;
+            }
+            usedMap = uploaded;
+        } else {
+            // Map failed: fall through to glBufferData below (upload accounting
+            // stays correct even though a map was attempted).
+            if (sampled) {
+                vertexPrepMs += Milli(Clock::now() - mapStart).count();
+                ++extraStamps;
+            }
+        }
+        if (!uploaded) {
+            mVertexBufferCapacity = bytes;
+        }
+    }
+#endif
+    if (!uploaded) {
+        const auto uploadStart = stamp(sampled);
+        glBufferData(GL_ARRAY_BUFFER, bytes, buf_vbo, GL_STREAM_DRAW);
+        if (sampled) {
+            uploadMs += Milli(Clock::now() - uploadStart).count();
+            ++extraStamps;
+        }
+        ++bufferDataCalls;
+    }
+
+    // Async GPU timer: begin outside the drawArrays CPU stamp so the query
+    // calls do not contaminate the reported drawArrays CPU time. No glFinish.
+    GLuint gpuQuery = 0;
+    bool gpuQueryActive = false;
+#ifdef USE_OPENGLES
+    if (diag && mGpuTimerAvailable && (++mGpuDrawCounter % Diag::GpuSampleEvery()) == 0) {
+        for (int i = 0; i < 4; ++i) {
+            const int slot = (mGpuTimerNext + i) % 4;
+            if (!mGpuTimerPending[slot]) {
+                gpuQuery = mGpuTimerQueries[slot];
+                mGpuTimerPending[slot] = true;
+                mGpuTimerNext = (slot + 1) % 4;
+                gpuQueryActive = true;
+                break;
+            }
+        }
+        if (gpuQueryActive) glBeginQuery(kBananaTimeElapsedExt, gpuQuery);
+    }
+#endif
+
+    const auto t3 = stamp(sampled);
     glDrawArrays(GL_TRIANGLES, 0, 3 * buf_vbo_num_tris);
+    const auto t4 = stamp(sampled);
+#ifdef USE_OPENGLES
+    if (gpuQueryActive) glEndQuery(kBananaTimeElapsedExt);
+#else
+    (void)gpuQuery;
+#endif
+
+    if (diag) {
+        Diag::DrawPhases phases;
+        phases.usedMap = usedMap;
+        phases.bufferDataCalls = bufferDataCalls;
+        phases.reallocs = reallocs;
+        phases.bytes = static_cast<uint64_t>(bytes);
+        phases.triangles = static_cast<uint64_t>(buf_vbo_num_tris);
+        if (sampled) {
+            phases.depthMs = Milli(t1 - t0).count();
+            phases.uniformsMs = Milli(t2 - t1).count();
+            phases.vertexPrepMs = vertexPrepMs;
+            phases.uploadMs = uploadMs;
+            phases.drawMs = Milli(t4 - t3).count();
+            Diag::AddClockReads(extraStamps + 5);
+
+            // Compact fingerprint over vertex bytes, textures, states and
+            // shader; sampled 1/N so three subframes can be compared cheaply.
+            uint64_t fp = Diag::kFnvBasis;
+            fp = Diag::Mix(fp, static_cast<uint64_t>(buf_vbo_len));
+            fp = Diag::Mix(fp, static_cast<uint64_t>(buf_vbo_num_tris));
+            const uint32_t* words = reinterpret_cast<const uint32_t*>(buf_vbo);
+            const size_t head = buf_vbo_len < 8 ? buf_vbo_len : 8;
+            for (size_t i = 0; i < head; ++i) fp = Diag::Mix(fp, words[i]);
+            if (buf_vbo_len > 8) {
+                for (size_t i = buf_vbo_len - 8; i < buf_vbo_len; ++i) fp = Diag::Mix(fp, words[i]);
+            }
+            fp = Diag::Mix(fp, static_cast<uint64_t>(mCurrentTextureIds[0]));
+            fp = Diag::Mix(fp, static_cast<uint64_t>(mCurrentTextureIds[1]));
+            uint64_t stateBits = static_cast<uint64_t>(mCurrentDepthTest) |
+                                 (static_cast<uint64_t>(mCurrentDepthMask) << 1) |
+                                 (static_cast<uint64_t>(mCurrentZmodeDecal) << 2) |
+                                 (static_cast<uint64_t>(mLastBlendEnabled) << 3) |
+                                 (static_cast<uint64_t>(mLastScissorEnabled) << 4);
+            fp = Diag::Mix(fp, stateBits);
+            fp = Diag::Mix(fp, mCurrentShaderProgram != nullptr ? mCurrentShaderProgram->openglProgramId : 0);
+            phases.fingerprint = fp;
+        }
+        Diag::RecordDraw(phases, sampled);
+    }
 }
 
 void GfxRenderingAPIOGL::Init() {
@@ -748,7 +900,33 @@ void GfxRenderingAPIOGL::OnResize() {
 
 void GfxRenderingAPIOGL::StartFrame() {
     mFrameCount++;
+    if (BananaFast3dDiag::Enabled()) {
+#ifdef USE_OPENGLES
+        PollGpuTimers();
+#endif
+        BananaFast3dDiag::ReportIfDue();
+    }
 }
+
+#ifdef USE_OPENGLES
+void GfxRenderingAPIOGL::PollGpuTimers() {
+    if (!mGpuTimerAvailable) return;
+    for (int i = 0; i < 4; ++i) {
+        if (!mGpuTimerPending[i]) continue;
+        GLuint available = 0;
+        glGetQueryObjectuiv(mGpuTimerQueries[i], GL_QUERY_RESULT_AVAILABLE, &available);
+        if (!available) continue;
+        GLint disjoint = 0;
+        glGetIntegerv(kBananaGpuDisjointExt, &disjoint);
+        GLuint nanoseconds = 0;
+        if (!disjoint) {
+            glGetQueryObjectuiv(mGpuTimerQueries[i], GL_QUERY_RESULT, &nanoseconds);
+        }
+        BananaFast3dDiag::RecordGpu(nanoseconds, disjoint != 0);
+        mGpuTimerPending[i] = false;
+    }
+}
+#endif
 
 void GfxRenderingAPIOGL::EndFrame() {
     glFlush();

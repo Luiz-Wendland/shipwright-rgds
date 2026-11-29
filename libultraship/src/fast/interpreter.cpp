@@ -34,6 +34,7 @@
 #include <string>
 
 #include "fast/interpreter.h"
+#include "fast/BananaFast3dDiag.h"
 #include "fast/lus_gbi.h"
 #include "fast/backends/gfx_window_manager_api.h"
 #include "fast/backends/gfx_rendering_api.h"
@@ -5184,6 +5185,38 @@ void Interpreter::RunGuiOnly() {
 }
 
 void Interpreter::Run(Gfx* commands, const std::unordered_map<Mtx*, MtxF>& mtx_replacements) {
+    static const bool detailProfile = [] {
+        const char* setting = std::getenv("SOH_BANANA_PROFILE");
+        return setting != nullptr && std::strcmp(setting, "2") == 0;
+    }();
+    static const bool shadowCapture = [] {
+        const char* setting = std::getenv("SOH_BANANA_REPLAY_SHADOW");
+        return setting != nullptr && std::strcmp(setting, "1") == 0;
+    }();
+    using ProfileClock = std::chrono::steady_clock;
+    const auto profileStart = detailProfile ? ProfileClock::now() : ProfileClock::time_point{};
+    uint64_t profileCommands = 0;
+    const bool gfxDiag = BananaFast3dDiag::Enabled();
+    uint64_t diagCommands = 0;
+    if (gfxDiag) {
+        BananaFast3dDiag::SetCurrentIndex(mInterpolationIndex);
+    }
+    if (detailProfile) {
+        sFast3dDetailSample = Fast3dDetailSample{ .active = true };
+    }
+    if (shadowCapture) {
+        sFast3dDetailSample.shadowActive = true;
+        sFast3dDetailSample.scene = mShadowScene;
+        sFast3dDetailSample.gameplayTick = mShadowGameplayTick;
+        sFast3dDetailSample.subframe = mShadowSubframe;
+        sFast3dDetailSample.subframeCount = mShadowSubframeCount;
+        sFast3dDetailSample.tickValid = mShadowTickValid;
+        sFast3dDetailSample.interpolated = mShadowInterpolated;
+        sFast3dDetailSample.currentOpcode = 0xFF;
+        sFast3dDetailSample.eventCount = 0;
+        sFast3dDetailSample.overflowEvents = 0;
+    }
+    const DisplayListInterpreterScope executing(this);
     SpReset();
 
     mGetPixelDepthPending.clear();
@@ -5203,7 +5236,21 @@ void Interpreter::Run(Gfx* commands, const std::unordered_map<Mtx*, MtxF>& mtx_r
     auto dbg = mGfxDebugger;
     g_exec_stack.start((F3DGfx*)commands);
     while (!g_exec_stack.cmd_stack.empty()) {
+        if (detailProfile) {
+            ++profileCommands;
+        }
         auto cmd = g_exec_stack.cmd_stack.top();
+        if (gfxDiag) {
+            // Sampled 1/4: identical command streams yield identical hashes,
+            // so the three subframes of one tick remain comparable.
+            ++diagCommands;
+            if ((diagCommands % 4) == 0) {
+                BananaFast3dDiag::RecordCommand(cmd->words.w0, cmd->words.w1);
+            }
+        }
+        if (shadowCapture) {
+            sFast3dDetailSample.currentOpcode = static_cast<uint8_t>(cmd->words.w0 >> 24);
+        }
 
         if (dbg->IsDebugging()) {
             g_exec_stack.gfx_path.push_back(cmd);
@@ -5223,6 +5270,9 @@ void Interpreter::Run(Gfx* commands, const std::unordered_map<Mtx*, MtxF>& mtx_r
     }
 
     Flush();
+    if (gfxDiag) {
+        BananaFast3dDiag::RecordRun(diagCommands);
+    }
     mGfxFrameBuffer = 0;
     currentDir = std::stack<std::string>();
 
@@ -5245,6 +5295,69 @@ void Interpreter::Run(Gfx* commands, const std::unordered_map<Mtx*, MtxF>& mtx_r
         mRapi->StartDrawToFramebuffer(0, 1);
 
         assert(0 && "active framebuffer was never reset back to original");
+    }
+    if (detailProfile) {
+        static auto reportStart = ProfileClock::now();
+        static uint64_t runs = 0;
+        static uint64_t commands = 0;
+        using Ms = std::chrono::duration<double, std::milli>;
+        const double thisRunWallMs = Ms(ProfileClock::now() - profileStart).count();
+        sFast3dDetailSample.active = false;
+        ++runs;
+        commands += profileCommands;
+        static double totalRunWallMs = 0.0;
+        totalRunWallMs += thisRunWallMs;
+        static uint64_t flushes = 0;
+        static uint64_t draws = 0;
+        static double drawWallMs = 0.0;
+        flushes += sFast3dDetailSample.flushCalls;
+        draws += sFast3dDetailSample.drawCalls;
+        drawWallMs += sFast3dDetailSample.drawWallMs;
+        const auto now = ProfileClock::now();
+        if (Ms(now - reportStart).count() >= 3000.0) {
+            const double avgRunMs = totalRunWallMs / runs;
+            const double avgDrawMs = drawWallMs / runs;
+            SPDLOG_INFO("Banana Fast3D detail (3s): Run CPU wall {:.3f} ms/run; DrawTriangles backend-call wall "
+                        "{:.3f} ms/run ({} calls/run); residual not attributed {:.3f} ms/run; "
+                        "Flush {} calls/run; gfx commands {} /run. DrawTriangles is nested in Run; "
+                        "residual is a difference, not pure interpreter CPU; no GPU time measured",
+                        avgRunMs, avgDrawMs, draws / runs, avgRunMs - avgDrawMs, flushes / runs, commands / runs);
+            reportStart = now;
+            runs = commands = 0;
+            totalRunWallMs = drawWallMs = 0.0;
+            flushes = draws = 0;
+            sFast3dDetailSample.active = false;
+            sFast3dDetailSample.flushCalls = 0;
+            sFast3dDetailSample.drawCalls = 0;
+            sFast3dDetailSample.drawWallMs = 0.0;
+        }
+    }
+    if (shadowCapture) {
+        char sequence[4096];
+        size_t used = static_cast<size_t>(std::snprintf(
+            sequence, sizeof(sequence),
+            "Banana replay-shadow tick_valid=%u tick_key=%u:%u subframe=%u/%u matrix=%s batches=[",
+            sFast3dDetailSample.tickValid ? 1U : 0U, sFast3dDetailSample.scene, sFast3dDetailSample.gameplayTick,
+            sFast3dDetailSample.subframe, sFast3dDetailSample.subframeCount,
+            sFast3dDetailSample.interpolated ? "interpolated" : "original"));
+        for (uint32_t i = 0; i < sFast3dDetailSample.eventCount && used < sizeof(sequence); ++i) {
+            const auto& event = sFast3dDetailSample.shadowEvents[i];
+            const int written = std::snprintf(sequence + used, sizeof(sequence) - used, "%s%u:0x%02x:%u:%u",
+                                               i == 0 ? "" : ",", i, event.opcode, event.triangles,
+                                               event.floatsPerVertex);
+            if (written < 0 || static_cast<size_t>(written) >= sizeof(sequence) - used) {
+                used = sizeof(sequence);
+                break;
+            }
+            used += static_cast<size_t>(written);
+        }
+        if (used < sizeof(sequence)) {
+            std::snprintf(sequence + used, sizeof(sequence) - used, "] overflow=%u",
+                          sFast3dDetailSample.overflowEvents);
+        } else {
+            sequence[sizeof(sequence) - 1] = '\0';
+        }
+        SPDLOG_INFO("{}", sequence);
     }
 }
 
