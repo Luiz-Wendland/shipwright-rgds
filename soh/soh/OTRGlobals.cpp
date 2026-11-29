@@ -51,6 +51,7 @@
 #include <ship/window/gui/resource/Font.h>
 #include <ship/utils/StringHelper.h>
 #include "Enhancements/custom-message/CustomMessageManager.h"
+#include "Enhancements/DualScreenHUD/DualScreenHUD.h"
 #include "util.h"
 
 #include <fast/Fast3dGui.h>
@@ -1814,6 +1815,7 @@ void RunCommands(Gfx* Commands, int time, int step, int denom, int count) {
         wnd->DrawAndRunGraphicsCommands(Commands, mtx_replacements);
         intp->mInterpolationIndex++;
     }
+    DualScreenHUD_PresentFrame();
     ImGui::PopStyleColor();
 }
 

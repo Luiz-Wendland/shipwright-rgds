@@ -13,6 +13,7 @@
 #include "soh/ResourceManagerHelpers.h"
 #include "soh/SaveManager.h"
 #include "soh/framebuffer_effects.h"
+#include "soh/Enhancements/DualScreenHUD/DualScreenHUD.h"
 
 #include <time.h>
 #include <assert.h>
@@ -1290,7 +1291,11 @@ void Play_DrawOverlayElements(PlayState* play) {
     }
 
     if (gSaveContext.gameMode == GAMEMODE_NORMAL) {
+        const bool dualScreenHudActive = DualScreenHUD_BeginHudPass();
         Interface_Draw(play);
+        if (dualScreenHudActive) {
+            DualScreenHUD_EndHudPass();
+        }
     }
 
     Message_Draw(play);

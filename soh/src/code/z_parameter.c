@@ -6,6 +6,7 @@
 #include "soh_assets.h"
 
 #include "soh/Enhancements/gameplaystats.h"
+#include "soh/Enhancements/DualScreenHUD/DualScreenHUD.h"
 #include "soh/Enhancements/custom-message/CustomMessageInterfaceAddon.h"
 #include "soh/Enhancements/cosmetics/cosmeticsTypes.h"
 #include "soh/ShipUtils.h"
@@ -20,6 +21,7 @@
 #include "soh/OTRGlobals.h"
 #include "soh/ResourceManagerHelpers.h"
 #include "soh/Enhancements/gameplaystats.h"
+#include "soh/Enhancements/DualScreenHUD/DualScreenHUD.h"
 #include "soh/ObjectExtension/ActorMaximumHealth.h"
 #include "soh/Enhancements/speedrun/Speedrun.h"
 
@@ -5413,6 +5415,8 @@ void Interface_Draw(PlayState* play) {
         Minimap_Draw(play);
 
         if ((R_PAUSE_MENU_MODE != 2) && (R_PAUSE_MENU_MODE != 3)) {
+            const bool dualScreenHudPaused = DualScreenHUD_PauseHudPass();
+
             if (CVarGetInteger(CVAR_ENHANCEMENT("MirroredWorld"), 0)) {
                 gSPMatrix(OVERLAY_DISP++, interfaceCtx->view.projectionFlippedPtr,
                           G_MTX_NOPUSH | G_MTX_LOAD | G_MTX_PROJECTION);
@@ -5426,6 +5430,10 @@ void Interface_Draw(PlayState* play) {
             // Render enemy health bar after Z-target to leverage set variables
             if (CVarGetInteger(CVAR_ENHANCEMENT("EnemyHealthBar"), 0)) {
                 Interface_DrawEnemyHealthBar(&play->actorCtx.targetCtx, play);
+            }
+
+            if (dualScreenHudPaused) {
+                DualScreenHUD_ResumeHudPass();
             }
         }
 
