@@ -3,11 +3,14 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <vector>
 #include <chrono>
 #include <optional>
+#include <thread>
 #include <spdlog/common.h>
 #include <imgui.h>
 
@@ -457,7 +460,7 @@ void OTRGlobals::RunExtract(int argc, char* argv[]) {
     OSFatal();
 #endif
 
-    if (!std::filesystem::exists(installPath + "/assets")) {
+    if (vanillaVersion.major == 0 && mqVersion.major == 0 && !std::filesystem::exists(installPath + "/assets")) {
         SohGui::RegisterPopup("Extractor assets not found",
                               "No O2R files found. Missing 'assets/' folder needed to generate OTR file.\nPlease "
                               "re-extract them from the download or.\n\nExiting...",
@@ -1051,6 +1054,9 @@ bool OTRGlobals::HasOriginal() {
 }
 
 uint32_t OTRGlobals::GetInterpolationFPS() {
+    if (DualScreenHUD_HasStackedPanels()) {
+        return std::clamp(CVarGetInteger(CVAR_SETTING("InterpolationFPS"), 30), 20, 60);
+    }
     if (CVarGetInteger(CVAR_SETTING("MatchRefreshRate"), 0)) {
         return Ship::Context::GetRawInstance()->GetWindow()->GetCurrentRefreshRate();
     } else if (CVarGetInteger(CVAR_VSYNC_ENABLED, 1) ||
@@ -1794,8 +1800,81 @@ extern "C" void Graph_StartFrame() {
 #endif
 }
 
+namespace {
+
+using NativeFrameClock = std::chrono::steady_clock;
+
+struct InterpolationBudget {
+    NativeFrameClock::time_point deadline{};
+    NativeFrameClock::duration period{};
+    NativeFrameClock::duration drawTime{};
+    int target = 0;
+
+    void Begin(int originalFps, int targetFps) {
+        const auto now = NativeFrameClock::now();
+        const auto nextPeriod = std::chrono::duration_cast<NativeFrameClock::duration>(
+            std::chrono::duration<double>(1.0 / originalFps));
+        if (target != targetFps || period != nextPeriod || now >= deadline + nextPeriod) {
+            deadline = now;
+            drawTime = {};
+        }
+        period = nextPeriod;
+        target = targetFps;
+        deadline += period;
+    }
+
+    bool ShouldSkip(NativeFrameClock::time_point now) const {
+        // Keep time for the last draw and allow a small scheduling margin for transient spikes.
+        return drawTime.count() != 0 && now + drawTime * 2 > deadline + std::chrono::milliseconds(2);
+    }
+
+    void Sample(NativeFrameClock::duration elapsed) {
+        drawTime = drawTime.count() == 0 ? elapsed : (drawTime * 3 + elapsed) / 4;
+    }
+};
+
+struct AdaptiveProfile {
+    using Clock = NativeFrameClock;
+    Clock::time_point windowStart{};
+    unsigned commands = 0;
+    unsigned expected = 0;
+    unsigned interpolated = 0;
+    unsigned drawCalls = 0;
+    unsigned drawAttempts = 0;
+    unsigned drawRejected = 0;
+    unsigned controllerSkipped = 0;
+    unsigned samples = 0;
+    double interpolationMs = 0;
+    double drawCallMs = 0;
+    double predictedDrawMs = 0;
+    double adaptiveSleepMs = 0;
+
+    void ReportIfDue(Clock::time_point now, bool closeInterval = false) {
+        using Milliseconds = std::chrono::duration<double, std::milli>;
+        const double elapsed = Milliseconds(now - windowStart).count();
+        if (elapsed < 3000 && !closeInterval) {
+            return;
+        }
+        const auto emissionBucket =
+            std::chrono::duration_cast<std::chrono::seconds>(now.time_since_epoch()).count() / 3;
+        SPDLOG_INFO("Banana adaptive emission_bucket {} (independent aggregate; not aligned with other reports), "
+                    "interval_ms {:.1f}{}: commands {}, candidates {}, interpolation calls {}, successful draw "
+                    "calls {}/{}, draw rejected {}, controller skipped {}, controller samples {}, interpolation "
+                    "{:.2f} ms/actual call, draw call {:.2f} ms/attempt, predicted draw {:.2f} ms/sample, "
+                    "post-discard sleep {:.2f} ms",
+                    emissionBucket, elapsed, closeInterval ? " (closed: adaptive=false)" : "", commands, expected,
+                    interpolated, drawCalls, drawAttempts, drawRejected, controllerSkipped, samples,
+                    interpolated ? interpolationMs / interpolated : 0.0,
+                    drawAttempts ? drawCallMs / drawAttempts : 0.0,
+                    samples ? predictedDrawMs / samples : 0.0, adaptiveSleepMs);
+        *this = closeInterval ? AdaptiveProfile{} : AdaptiveProfile{ .windowStart = now };
+    }
+};
+
+} // namespace
+
 // Interpolated frames of a tick are evenly spaced numerators time+step, time+2*step, ... over denom.
-void RunCommands(Gfx* Commands, int time, int step, int denom, int count) {
+void RunCommands(Gfx* Commands, int time, int step, int denom, int count, int originalFps) {
     auto wnd = std::dynamic_pointer_cast<Fast::Fast3dWindow>(OTRGlobals::Instance->context->GetWindow());
 
     if (wnd == nullptr) {
@@ -1805,19 +1884,110 @@ void RunCommands(Gfx* Commands, int time, int step, int denom, int count) {
     // Process window events for resize, mouse, keyboard events
     wnd->HandleEvents();
 
-    auto intp = wnd->GetInterpreterWeak().lock().get();
+    auto intp = wnd->GetInterpreterWeak().lock();
     intp->mInterpolationIndex = 0;
+    static const bool useAdaptiveInterpolation = [] {
+        const char* setting = std::getenv("SOH_BANANA_ADAPTIVE");
+        return DualScreenHUD_HasStackedPanels() && (setting == nullptr || std::strcmp(setting, "0") != 0);
+    }();
+    const bool adaptive = useAdaptiveInterpolation && CVarGetInteger(CVAR_SETTING("AdaptiveInterpolation"), 1) &&
+                          denom == 60 && denom > originalFps && step > 0;
+    static const bool profileAdaptive = [] {
+        const char* setting = std::getenv("SOH_BANANA_PROFILE");
+        return setting != nullptr && (std::strcmp(setting, "1") == 0 || std::strcmp(setting, "2") == 0);
+    }();
+    static const bool shadowReplay = [] {
+        const char* setting = std::getenv("SOH_BANANA_REPLAY_SHADOW");
+        return setting != nullptr && std::strcmp(setting, "1") == 0;
+    }();
+    const bool collectAdaptiveProfile = profileAdaptive && adaptive;
+    static InterpolationBudget budget;
+    static AdaptiveProfile adaptiveProfile;
+    if (collectAdaptiveProfile) {
+        if (adaptiveProfile.windowStart == NativeFrameClock::time_point{}) {
+            adaptiveProfile.windowStart = NativeFrameClock::now();
+        }
+        ++adaptiveProfile.commands;
+        adaptiveProfile.expected += count;
+    } else if (profileAdaptive && adaptiveProfile.windowStart != NativeFrameClock::time_point{}) {
+        adaptiveProfile.ReportIfDue(NativeFrameClock::now(), true);
+    }
+    static std::unordered_map<Mtx*, MtxF> interpolatedMatrices;
+    static const std::unordered_map<Mtx*, MtxF> originalMatrices;
+    if (adaptive) {
+        budget.Begin(originalFps, denom);
+    }
 
+    bool skipped = false;
     UIWidgets::Colors themeColor =
         static_cast<UIWidgets::Colors>(CVarGetInteger(CVAR_SETTING("Menu.Theme"), UIWidgets::Colors::LightBlue));
     ImGui::PushStyleColor(ImGuiCol_TitleBgActive, UIWidgets::ColorValues.at(themeColor));
     for (int i = 0; i < count; i++) {
         time += step;
-        std::unordered_map<Mtx*, MtxF> mtx_replacements =
-            (time == denom) ? std::unordered_map<Mtx*, MtxF>() : FrameInterpolation_Interpolate((float)time / denom);
+        const auto started = adaptive ? NativeFrameClock::now() : NativeFrameClock::time_point{};
+        // Only discard intermediate presentations. The last draw still runs the game display list.
+        if (adaptive && i + 1 < count && budget.ShouldSkip(started)) {
+            skipped = true;
+            if (collectAdaptiveProfile) {
+                ++adaptiveProfile.controllerSkipped;
+            }
+            continue;
+        }
         intp->mInterpolationT = (float)time / denom;
-        wnd->DrawAndRunGraphicsCommands(Commands, mtx_replacements);
-        intp->mInterpolationIndex++;
+        const bool interpolate = time != denom;
+        if (shadowReplay) {
+            intp->SetShadowReplayContext(gPlayState ? static_cast<uint32_t>(gPlayState->sceneNum) : 0,
+                                         gPlayState ? gPlayState->gameplayFrames : 0,
+                                         static_cast<uint32_t>(i), static_cast<uint32_t>(count), gPlayState != nullptr,
+                                         interpolate);
+        }
+        if (interpolate) {
+            const auto interpolationStart =
+                collectAdaptiveProfile ? NativeFrameClock::now() : NativeFrameClock::time_point{};
+            FrameInterpolation_Interpolate(intp->mInterpolationT, interpolatedMatrices);
+            if (collectAdaptiveProfile) {
+                using Milliseconds = std::chrono::duration<double, std::milli>;
+                ++adaptiveProfile.interpolated;
+                adaptiveProfile.interpolationMs +=
+                    Milliseconds(NativeFrameClock::now() - interpolationStart).count();
+            }
+        }
+        const auto drawStart = collectAdaptiveProfile ? NativeFrameClock::now() : NativeFrameClock::time_point{};
+        const bool drawSucceeded =
+            wnd->DrawAndRunGraphicsCommands(Commands, interpolate ? interpolatedMatrices : originalMatrices);
+        const auto drawFinished = collectAdaptiveProfile ? NativeFrameClock::now() : NativeFrameClock::time_point{};
+        if (collectAdaptiveProfile) {
+            using Milliseconds = std::chrono::duration<double, std::milli>;
+            ++adaptiveProfile.drawAttempts;
+            adaptiveProfile.drawRejected += !drawSucceeded;
+            adaptiveProfile.drawCallMs += Milliseconds(drawFinished - drawStart).count();
+        }
+        if (drawSucceeded) {
+            ++intp->mInterpolationIndex;
+            if (adaptive) {
+                const auto sampled = NativeFrameClock::now();
+                budget.Sample(sampled - started);
+                if (collectAdaptiveProfile) {
+                    using Milliseconds = std::chrono::duration<double, std::milli>;
+                    ++adaptiveProfile.drawCalls;
+                    ++adaptiveProfile.samples;
+                    adaptiveProfile.predictedDrawMs += Milliseconds(sampled - started).count();
+                }
+            }
+        }
+    }
+    if (adaptive && skipped) {
+        // With fewer swaps the renderer's limiter alone would advance game logic too fast.
+        const auto sleepStart = collectAdaptiveProfile ? NativeFrameClock::now() : NativeFrameClock::time_point{};
+        std::this_thread::sleep_until(budget.deadline);
+        if (collectAdaptiveProfile) {
+            adaptiveProfile.adaptiveSleepMs += std::chrono::duration<double, std::milli>(
+                                                   NativeFrameClock::now() - sleepStart)
+                                                   .count();
+        }
+    }
+    if (collectAdaptiveProfile) {
+        adaptiveProfile.ReportIfDue(NativeFrameClock::now());
     }
     DualScreenHUD_PresentFrame();
     ImGui::PopStyleColor();
@@ -1871,7 +2041,7 @@ extern "C" void Graph_ProcessGfxCommands(Gfx* commands) {
         count = 1;
     }
 
-    RunCommands(commands, start_time, step, next_original_frame, count);
+    RunCommands(commands, start_time, step, next_original_frame, count, original_fps);
 
     last_fps = fps;
     last_update_rate = R_UPDATE_RATE;
