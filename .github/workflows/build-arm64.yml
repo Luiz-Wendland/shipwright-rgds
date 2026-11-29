@@ -1,0 +1,77 @@
+name: build-arm64
+
+# Build the BananaOS RG DS / RG DS Plus (AArch64) soh.elf from source only.
+# No ROM, O2R/OTR archive, save file, firmware image or firmware library is
+# required or shipped by this workflow.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-arm64-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: AArch64 ELF (Ubuntu ARM runner)
+    runs-on: ubuntu-22.04-arm
+    env:
+      DEBIAN_FRONTEND: noninteractive
+    steps:
+      - name: Checkout (including the Torch submodule)
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          fetch-depth: 1
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            $(cat linux-build-deps/apt.txt) \
+            libgles2-mesa-dev libegl1-mesa-dev libegl1 \
+            pkg-config python3
+
+      # Shipwright needs tinyxml2 >= 10 (CMake config), newer than Ubuntu 22.04.
+      - name: Install tinyxml2 10
+        run: sudo apt-get remove -y libtinyxml2-dev || true
+      - uses: ./.github/actions/install-tinyxml2
+
+      - name: Configure (OpenGL ES, Release)
+        run: |
+          cmake --no-warn-unused-cli -S . -B build-arm64 -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DUSE_OPENGLES=1 \
+            -DSOH_RELEASE_OPT_LEVEL=2 \
+            -DSOH_DOWNLOAD_GAMECONTROLLER_DB=OFF \
+            -DCMAKE_POLICY_VERSION_MINIMUM=3.5
+
+      - name: Build soh.elf
+        run: cmake --build build-arm64 --target soh -j4
+
+      - name: Verify AArch64 ELF and record checksum
+        run: |
+          test -s build-arm64/soh/soh.elf
+          file build-arm64/soh/soh.elf | tee elf-info.txt
+          file build-arm64/soh/soh.elf | grep -Eq 'ELF 64-bit.*(ARM aarch64|AArch64)'
+          readelf -h build-arm64/soh/soh.elf | grep -E 'Class:|Data:|Machine:'
+          readelf -h build-arm64/soh/soh.elf | grep -q 'Machine:.*AArch64'
+          sha256sum build-arm64/soh/soh.elf | sed 's|build-arm64/soh/soh.elf|soh.elf|' | tee SHA256SUMS
+
+      - name: Upload ELF artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: soh-bananaos-rgds-aarch64
+          path: |
+            build-arm64/soh/soh.elf
+            SHA256SUMS
+            elf-info.txt
+          if-no-files-found: error
+          retention-days: 30
