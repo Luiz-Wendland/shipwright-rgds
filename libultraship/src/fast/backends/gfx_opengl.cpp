@@ -5,6 +5,7 @@
 #include <stdbool.h>
 #include <stdio.h>
 
+#include <cstring>
 #include <map>
 #include <unordered_map>
 
@@ -73,32 +74,80 @@ void GfxRenderingAPIOGL::SetUniforms(ShaderProgram* prg) const {
 }
 
 void GfxRenderingAPIOGL::SetPerDrawUniforms() {
-    glUniform1f(mCurrentShaderProgram->prim_depth_location, mCurrentPrimDepth);
+    ShaderProgram* prg = mCurrentShaderProgram;
+    if (!mSkipRedundantUniforms) {
+        glUniform1f(prg->prim_depth_location, mCurrentPrimDepth);
 
-    if (mCurrentShaderProgram->usedTextures[0] || mCurrentShaderProgram->usedTextures[1]) {
+        if (prg->usedTextures[0] || prg->usedTextures[1]) {
+            GLint filtering[2] = { textures[mCurrentTextureIds[0]].filtering, textures[mCurrentTextureIds[1]].filtering };
+            glUniform1iv(prg->texture_filtering_location, 2, filtering);
+
+            GLint width[2] = { textures[mCurrentTextureIds[0]].width, textures[mCurrentTextureIds[1]].width };
+            glUniform1iv(prg->texture_width_location, 2, width);
+
+            GLint height[2] = { textures[mCurrentTextureIds[0]].height, textures[mCurrentTextureIds[1]].height };
+            glUniform1iv(prg->texture_height_location, 2, height);
+        }
+        return;
+    }
+
+    uint32_t primDepthBits;
+    static_assert(sizeof(primDepthBits) == sizeof(mCurrentPrimDepth));
+    std::memcpy(&primDepthBits, &mCurrentPrimDepth, sizeof(primDepthBits));
+    if (prg->prim_depth_location >= 0 &&
+        (!prg->primDepthCacheValid || prg->primDepthBits != primDepthBits)) {
+        glUniform1f(prg->prim_depth_location, mCurrentPrimDepth);
+        prg->primDepthBits = primDepthBits;
+        prg->primDepthCacheValid = true;
+    }
+
+    if (prg->usedTextures[0] || prg->usedTextures[1]) {
         GLint filtering[2] = { textures[mCurrentTextureIds[0]].filtering, textures[mCurrentTextureIds[1]].filtering };
-        glUniform1iv(mCurrentShaderProgram->texture_filtering_location, 2, filtering);
-
         GLint width[2] = { textures[mCurrentTextureIds[0]].width, textures[mCurrentTextureIds[1]].width };
-        glUniform1iv(mCurrentShaderProgram->texture_width_location, 2, width);
-
         GLint height[2] = { textures[mCurrentTextureIds[0]].height, textures[mCurrentTextureIds[1]].height };
-        glUniform1iv(mCurrentShaderProgram->texture_height_location, 2, height);
+        if (prg->texture_filtering_location >= 0 &&
+            (!prg->textureFilteringCacheValid ||
+             std::memcmp(prg->textureFiltering, filtering, sizeof(filtering)) != 0)) {
+            glUniform1iv(prg->texture_filtering_location, 2, filtering);
+            std::memcpy(prg->textureFiltering, filtering, sizeof(filtering));
+            prg->textureFilteringCacheValid = true;
+        }
+        if (prg->texture_width_location >= 0 &&
+            (!prg->textureWidthCacheValid || std::memcmp(prg->textureWidth, width, sizeof(width)) != 0)) {
+            glUniform1iv(prg->texture_width_location, 2, width);
+            std::memcpy(prg->textureWidth, width, sizeof(width));
+            prg->textureWidthCacheValid = true;
+        }
+        if (prg->texture_height_location >= 0 &&
+            (!prg->textureHeightCacheValid || std::memcmp(prg->textureHeight, height, sizeof(height)) != 0)) {
+            glUniform1iv(prg->texture_height_location, 2, height);
+            std::memcpy(prg->textureHeight, height, sizeof(height));
+            prg->textureHeightCacheValid = true;
+        }
     }
 }
 
 void GfxRenderingAPIOGL::UnloadShader(ShaderProgram* old_prg) {
     if (old_prg != nullptr && old_prg == mLastLoadedShader) {
+        const bool diag = Diag::Enabled();
+        const auto t0 = diag ? Diag::Clock::now() : Diag::Clock::time_point{};
         for (unsigned int i = 0; i < old_prg->numAttribs; i++) {
             if (old_prg->attribLocations[i] >= 0) {
                 glDisableVertexAttribArray(old_prg->attribLocations[i]);
             }
         }
         mLastLoadedShader = nullptr;
+        if (diag) {
+            Diag::RecordAttribs(Diag::Milli(Diag::Clock::now() - t0).count(),
+                                (mFrameCount % Diag::PhaseSampleEvery()) == 0);
+            Diag::AddClockReads(2);
+        }
     }
 }
 
 void GfxRenderingAPIOGL::LoadShader(ShaderProgram* new_prg) {
+    const bool diag = Diag::Enabled();
+    const auto t0 = diag ? Diag::Clock::now() : Diag::Clock::time_point{};
     // if (!new_prg) return;
     mCurrentShaderProgram = new_prg;
     if (new_prg != mLastLoadedShader) {
@@ -419,6 +468,8 @@ static std::string BuildVsShader(const CCFeatures& cc_features) {
 
 void GfxRenderingAPIOGL::ClearShaderCache() {
     mShaderProgramPool.clear();
+    mCurrentShaderProgram = nullptr;
+    mLastLoadedShader = nullptr;
 }
 
 ShaderProgram* GfxRenderingAPIOGL::CreateAndLoadNewShader(uint64_t shader_id0, uint64_t shader_id1) {
@@ -893,6 +944,25 @@ void GfxRenderingAPIOGL::Init() {
     mPixelDepthRbSize = 1;
 
     glGetIntegerv(GL_MAX_SAMPLES, &mMaxMsaaLevel);
+#ifdef USE_OPENGLES
+    mSupportsDepthReadback = SDL_GL_ExtensionSupported("GL_NV_read_depth_stencil") == SDL_TRUE;
+    const char* stream = SDL_getenv("SOH_BANANA_STREAM_VBO");
+    mMapVertexBuffer = stream != nullptr && SDL_strcmp(stream, "map") == 0;
+    mGpuTimerAvailable = BananaFast3dDiag::Enabled() &&
+                         SDL_GL_ExtensionSupported("GL_EXT_disjoint_timer_query") == SDL_TRUE;
+    if (mGpuTimerAvailable) {
+        glGenQueries(4, mGpuTimerQueries);
+    } else if (BananaFast3dDiag::Enabled()) {
+        BananaFast3dDiag::RecordGpuUnavailable();
+    }
+    if (SDL_getenv("SOH_BANANA_PROFILE") != nullptr) {
+        SPDLOG_INFO("Banana GLES renderer: {}, native depth readback: {}, vertex uploads: {}",
+                    reinterpret_cast<const char*>(glGetString(GL_RENDERER)), mSupportsDepthReadback,
+                    mMapVertexBuffer ? "mapped" : "buffer data");
+    }
+#endif
+    const char* skipUniforms = SDL_getenv("SOH_BANANA_SKIP_REDUNDANT_UNIFORMS");
+    mSkipRedundantUniforms = skipUniforms != nullptr && SDL_strcmp(skipUniforms, "1") == 0;
 }
 
 void GfxRenderingAPIOGL::OnResize() {
@@ -1076,7 +1146,7 @@ void GfxRenderingAPIOGL::ResolveMSAAColorBuffer(int fb_id_target, int fb_id_sour
 
     glBlitFramebuffer(0, 0, fb_src.width, fb_src.height, 0, 0, fb_dst.width, fb_dst.height, GL_COLOR_BUFFER_BIT,
                       GL_NEAREST);
-    glBindFramebuffer(GL_FRAMEBUFFER, mCurrentFrameBuffer);
+    glBindFramebuffer(GL_FRAMEBUFFER, mFrameBuffers[mCurrentFrameBuffer].fbo);
 
     if (mLastScissorEnabled != 1) {
         mLastScissorEnabled = 1;
@@ -1109,6 +1179,12 @@ void GfxRenderingAPIOGL::CopyFramebuffer(int fb_dst_id, int fb_src_id, int srcX0
 
     FramebufferOGL src = mFrameBuffers[fb_src_id];
     const FramebufferOGL& dst = mFrameBuffers[fb_dst_id];
+    GLint previousReadFramebuffer = 0;
+    GLint previousDrawFramebuffer = 0;
+    GLint previousReadBuffer = GL_BACK;
+    glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &previousReadFramebuffer);
+    glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &previousDrawFramebuffer);
+    glGetIntegerv(GL_READ_BUFFER, &previousReadBuffer);
 
     // Adjust y values for non-inverted source frame buffers because opengl uses bottom left for origin
     if (!src.invertY) {
@@ -1163,9 +1239,9 @@ void GfxRenderingAPIOGL::CopyFramebuffer(int fb_dst_id, int fb_src_id, int srcX0
 
     glBlitFramebuffer(srcX0, srcY0, srcX1, srcY1, dstX0, dstY0, dstX1, dstY1, GL_COLOR_BUFFER_BIT, GL_NEAREST);
 
-    glBindFramebuffer(GL_FRAMEBUFFER, mFrameBuffers[mCurrentFrameBuffer].fbo);
-
-    glReadBuffer(GL_BACK);
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, previousReadFramebuffer);
+    glReadBuffer(previousReadBuffer);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, previousDrawFramebuffer);
 
     if (mLastScissorEnabled != 1) {
         mLastScissorEnabled = 1;
@@ -1202,19 +1278,26 @@ std::unordered_map<std::pair<float, float>, uint16_t, hash_pair_ff>
 GfxRenderingAPIOGL::GetPixelDepth(int fb_id, const std::set<std::pair<float, float>>& coordinates) {
     std::unordered_map<std::pair<float, float>, uint16_t, hash_pair_ff> res;
 
+#ifdef USE_OPENGLES
+    if (!mSupportsDepthReadback) {
+        // GLES cannot read this format without the extension. Skip the useless blits.
+        for (const auto& coordinate : coordinates) {
+            res.emplace(coordinate, 0);
+        }
+        return res;
+    }
+#endif
     FramebufferOGL& fb = mFrameBuffers[fb_id];
 
     // When looking up one value and the framebuffer is single-sampled, we can read pixels directly
     // Otherwise we need to blit first to a new buffer then read it
     if (coordinates.size() == 1 && fb.msaa_level <= 1) {
-        uint32_t depth_stencil_value;
+        uint32_t depth_stencil_value = 0;
         glBindFramebuffer(GL_FRAMEBUFFER, fb.fbo);
         int x = coordinates.begin()->first;
         int y = coordinates.begin()->second;
-#ifndef USE_OPENGLES // not supported on gles. Runs fine without it, but this may cause issues
         glReadPixels(x, fb.invertY ? fb.height - y : y, 1, 1, GL_DEPTH_STENCIL, GL_UNSIGNED_INT_24_8,
                      &depth_stencil_value);
-#endif
         res.emplace(*coordinates.begin(), (depth_stencil_value >> 18) << 2);
     } else {
         if (mPixelDepthRbSize < coordinates.size()) {
@@ -1233,6 +1316,7 @@ GfxRenderingAPIOGL::GetPixelDepth(int fb_id, const std::set<std::pair<float, flo
         glBindFramebuffer(GL_READ_FRAMEBUFFER, fb.fbo);
         glBindFramebuffer(GL_DRAW_FRAMEBUFFER, mPixelDepthFb);
 
+        const GLboolean scissorEnabled = glIsEnabled(GL_SCISSOR_TEST);
         glDisable(GL_SCISSOR_TEST); // needed for the blit operation
 
         {
@@ -1249,11 +1333,12 @@ GfxRenderingAPIOGL::GetPixelDepth(int fb_id, const std::set<std::pair<float, flo
             }
         }
 
+        if (scissorEnabled) {
+            glEnable(GL_SCISSOR_TEST);
+        }
         glBindFramebuffer(GL_READ_FRAMEBUFFER, mPixelDepthFb);
         std::vector<uint32_t> depth_stencil_values(coordinates.size());
-#ifndef USE_OPENGLES // not supported on gles. Runs fine without it, but this may cause issues
         glReadPixels(0, 0, coordinates.size(), 1, GL_DEPTH_STENCIL, GL_UNSIGNED_INT_24_8, depth_stencil_values.data());
-#endif
         {
             size_t i = 0;
             for (const auto& coord : coordinates) {
@@ -1262,7 +1347,7 @@ GfxRenderingAPIOGL::GetPixelDepth(int fb_id, const std::set<std::pair<float, flo
         }
     }
 
-    glBindFramebuffer(GL_FRAMEBUFFER, mCurrentFrameBuffer);
+    glBindFramebuffer(GL_FRAMEBUFFER, mFrameBuffers[mCurrentFrameBuffer].fbo);
 
     return res;
 }

@@ -331,9 +331,10 @@ void GfxWindowBackendSDL2::SetFullscreenImpl(bool on, bool call_callback) {
 void GfxWindowBackendSDL2::GetActiveWindowRefreshRate(uint32_t* refresh_rate) {
     int display_in_use = SDL_GetWindowDisplayIndex(mWnd);
 
-    SDL_DisplayMode mode;
-    SDL_GetCurrentDisplayMode(display_in_use, &mode);
-    *refresh_rate = mode.refresh_rate != 0 ? mode.refresh_rate : 60;
+    SDL_DisplayMode mode{};
+    *refresh_rate = SDL_GetCurrentDisplayMode(display_in_use, &mode) == 0 && mode.refresh_rate > 0
+                        ? mode.refresh_rate
+                        : 60;
 }
 
 static uint64_t previous_time;
@@ -480,7 +481,12 @@ void GfxWindowBackendSDL2::Init(const char* gameName, const char* gfxApiName, bo
         mCtx = SDL_GL_CreateContext(mWnd);
 
         SDL_GL_MakeCurrent(mWnd, mCtx);
-        SDL_GL_SetSwapInterval(mVsyncEnabled ? 1 : 0);
+        const int interval = SwapInterval(mVsyncEnabled);
+        const int result = SDL_GL_SetSwapInterval(interval);
+        if (IsBananaStackedVideo() && SDL_getenv("SOH_BANANA_PROFILE") != nullptr) {
+            SPDLOG_INFO("Banana EGL interval: requested {}, SDL reports {}, result {}", interval,
+                        SDL_GL_GetSwapInterval(), result);
+        }
 
         window_impl.Opengl = { mWnd, mCtx };
         window_impl.Backend = WindowBackend::FAST3D_SDL_OPENGL;
@@ -812,12 +818,42 @@ void GfxWindowBackendSDL2::SwapBuffersBegin() {
 
     if (mVsyncEnabled != nextVsyncEnabled) {
         mVsyncEnabled = nextVsyncEnabled;
-        SDL_GL_SetSwapInterval(mVsyncEnabled ? 1 : 0);
-        SDL_RenderSetVSync(mRenderer, mVsyncEnabled ? 1 : 0);
+        if (SDL_GL_GetCurrentContext() != nullptr) {
+            SDL_GL_SetSwapInterval(SwapInterval(mVsyncEnabled));
+        } else if (mRenderer != nullptr) {
+            SDL_RenderSetVSync(mRenderer, mVsyncEnabled ? 1 : 0);
+        }
     }
 
-    SyncFramerateWithTime();
+    static const bool profile = [] {
+        const char* setting = SDL_getenv("SOH_BANANA_PROFILE");
+        return !Fast::BananaUnifiedTelemetry::Enabled() && IsBananaStackedVideo() && setting != nullptr &&
+               (SDL_strcmp(setting, "1") == 0 || SDL_strcmp(setting, "2") == 0);
+    }();
+    static const bool tryDrmPacing = [] {
+        const char* setting = SDL_getenv("SOH_BANANA_PACING");
+        return IsBananaStackedVideo() && setting != nullptr && SDL_strcmp(setting, "drm") == 0;
+    }();
+    uint32_t refreshRate = 0;
+    if (tryDrmPacing) {
+        GetActiveWindowRefreshRate(&refreshRate);
+    }
+    // KMS can pace at the display rate. Lower interpolation rates still need the software limiter.
+    const bool drmPacing = tryDrmPacing && mTargetFps == refreshRate;
+    const bool unified = Fast::BananaUnifiedTelemetry::Enabled();
+    const auto start = (profile || unified) ? SwapClock::now() : SwapClock::time_point{};
+    double softwareSleepMs = 0;
+    if (!drmPacing) {
+        SyncFramerateWithTime(profile ? &softwareSleepMs : nullptr);
+    }
+    const auto paced = (profile || unified) ? SwapClock::now() : SwapClock::time_point{};
     SDL_GL_SwapWindow(mWnd);
+    if (unified) {
+        Fast::BananaUnifiedTelemetry::Swap(start, paced, SwapClock::now(), drmPacing, softwareSleepMs);
+    } else if (profile) {
+        static SwapTiming timing{ start };
+        timing.Sample(start, paced, SwapClock::now(), drmPacing, softwareSleepMs);
+    }
 }
 
 void GfxWindowBackendSDL2::SwapBuffersEnd() {

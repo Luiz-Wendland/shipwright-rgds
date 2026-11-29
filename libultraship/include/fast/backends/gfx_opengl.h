@@ -39,6 +39,14 @@ struct ShaderProgram {
     GLint texture_width_location;
     GLint texture_height_location;
     GLint texture_filtering_location;
+    bool primDepthCacheValid = false;
+    uint32_t primDepthBits = 0;
+    bool textureFilteringCacheValid = false;
+    GLint textureFiltering[2] = {};
+    bool textureWidthCacheValid = false;
+    GLint textureWidth[2] = {};
+    bool textureHeightCacheValid = false;
+    GLint textureHeight[2] = {};
 };
 
 struct FramebufferOGL {
