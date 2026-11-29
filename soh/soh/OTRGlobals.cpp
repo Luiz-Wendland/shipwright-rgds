@@ -879,7 +879,8 @@ void OTRGlobals::Initialize() {
                                               CVarGetInteger(CVAR_SETTING("AutoCaptureMouse"), 1));
     context->GetWindow()->SetForceCursorVisibility(CVarGetInteger(CVAR_SETTING("CursorVisibility"), 0));
 
-    context->InitAudio({ .SampleRate = 32000, .SampleLength = 1024, .DesiredBuffered = 1680 });
+    const int desiredAudioBuffer = DualScreenHUD_HasStackedPanels() ? 2800 : 1680;
+    context->InitAudio({ .SampleRate = 32000, .SampleLength = 1024, .DesiredBuffered = desiredAudioBuffer });
 
     // The menu is set up before audio is initialized, so its list of available audio backends has to be
     // populated here rather than in Menu::InitElement (where the window backends are handled).
@@ -1700,6 +1701,9 @@ extern "C" void Graph_StartFrame() {
 
     switch (dwScancode) {
         case KbScancode::LUS_KB_F1: {
+            if (DualScreenHUD_HasStackedPanels()) {
+                break;
+            }
             std::shared_ptr<SohModalWindow> modal =
                 static_pointer_cast<SohModalWindow>(gui->GetGuiWindow("Modal Window"));
             if (modal->IsPopupOpen("Menu Moved")) {

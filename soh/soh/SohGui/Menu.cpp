@@ -8,6 +8,7 @@
 #include "Menu.h"
 #include "BackendTypes.h"
 #include "UIWidgets.hpp"
+#include "soh/Enhancements/DualScreenHUD/DualScreenHUD.h"
 #include "soh/Enhancements/speedrun/Speedrun.h"
 #include "soh/OTRGlobals.h"
 #include "SohModals.h"
@@ -606,10 +607,13 @@ void Menu::DrawElement() {
 
     raceDisableActive = CVarGetInteger(CVAR_SETTING("DisableChanges"), 0);
 
-    windowHeight = ImGui::GetMainViewport()->WorkSize.y;
-    windowWidth = ImGui::GetMainViewport()->WorkSize.x;
+    const auto* viewport = ImGui::GetMainViewport();
+    const bool stacked = DualScreenHUD_HasStackedPanels();
+    const float topHeight = std::floor(viewport->Size.y * 0.5f);
+    windowHeight = stacked ? viewport->Size.y - topHeight : viewport->WorkSize.y;
+    windowWidth = stacked ? viewport->Size.x : viewport->WorkSize.x;
     auto windowFlags = ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings;
-    bool popout = CVarGetInteger(CVAR_SETTING("Menu.Popout"), 0) && allowPopout;
+    bool popout = !stacked && CVarGetInteger(CVAR_SETTING("Menu.Popout"), 0) && allowPopout;
     if (popout) {
         windowFlags = ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoDocking;
     }
@@ -630,7 +634,11 @@ void Menu::DrawElement() {
     auto windowCond = ImGuiCond_Always;
     if (!popout) {
         ImGui::SetNextWindowSize({ static_cast<float>(windowWidth), static_cast<float>(windowHeight) }, windowCond);
-        ImGui::SetNextWindowPos(ImGui::GetMainViewport()->GetCenter(), windowCond, { 0.5f, 0.5f });
+        if (stacked) {
+            ImGui::SetNextWindowPos(ImVec2(viewport->Pos.x, viewport->Pos.y + topHeight), windowCond);
+        } else {
+            ImGui::SetNextWindowPos(viewport->GetCenter(), windowCond, { 0.5f, 0.5f });
+        }
         ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
     }
 
@@ -889,7 +897,7 @@ void Menu::DrawElement() {
     std::string sectionMenuId = sectionIndex + " Settings";
     size_t columns = sidebar->at(sectionIndex).columnCount;
     size_t columnFuncs = sidebar->at(sectionIndex).columnWidgets.size();
-    if (windowWidth < 800) {
+    if (windowWidth < 800 || (DualScreenHUD_HasStackedPanels() && windowWidth <= 1024)) {
         columns = 1;
     }
     float columnWidth = (sectionWidth - style.ItemSpacing.x * columns) / columns;

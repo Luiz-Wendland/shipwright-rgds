@@ -14,6 +14,7 @@ bool DualScreenHUD_PauseHudPass(void);
 bool DualScreenHUD_ResumeHudPass(void);
 void DualScreenHUD_EndHudPass(void);
 void DualScreenHUD_PresentFrame(void);
+bool DualScreenHUD_HasStackedPanels(void);
 bool DualScreenHUD_IsActive(void);
 int32_t DualScreenHUD_GetFramebufferId(void);
 

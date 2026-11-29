@@ -4,6 +4,7 @@
 #include <ship/Context.h>
 
 #include "ResolutionEditor.h"
+#include "soh/Enhancements/DualScreenHUD/DualScreenHUD.h"
 #include "soh/SohGui/UIWidgets.hpp"
 #include "soh/OTRGlobals.h"
 #include "soh/SohGui/SohMenu.h"
@@ -379,6 +380,9 @@ void ResolutionCustomWidget(WidgetInfo& info) {
 }
 
 void RegisterResolutionWidgets() {
+    if (DualScreenHUD_HasStackedPanels()) {
+        return;
+    }
     auto fastWnd = dynamic_pointer_cast<Fast::Fast3dWindow>(Ship::Context::GetRawInstance()->GetWindow());
     mInterpreter = fastWnd->GetInterpreterWeak();
 
@@ -516,6 +520,9 @@ void RegisterResolutionWidgets() {
 }
 
 void UpdateResolutionVars() {
+    if (DualScreenHUD_HasStackedPanels()) {
+        return;
+    }
     // Clamp and update the cvars that don't use UIWidgets
     if (update[UPDATE_aspectRatioX] || update[UPDATE_aspectRatioY] || update[UPDATE_verticalPixelCount]) {
         if (update[UPDATE_aspectRatioX]) {

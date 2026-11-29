@@ -1,4 +1,6 @@
 #include <stdbool.h>
+#include <stdlib.h>
+#include <string.h>
 #include <libultraship/bridge/consolevariablebridge.h>
 #include "bootcommands.h"
 #include "soh/cvar_prefixes.h"
@@ -11,5 +13,10 @@ void BootCommands_Init() {
     CVarClear(CVAR_GENERAL("BetterDebugWarpScreenMQModeScene"));
 #if defined(__SWITCH__) || defined(__WIIU__)
     CVarRegisterInteger(CVAR_IMGUI_CONTROLLER_NAV, 1); // always enable controller nav on switch/wii u
+#else
+    const char* bananaPanels = getenv("SDL_BANANA_PANELS");
+    if (bananaPanels != NULL && strcmp(bananaPanels, "stack") == 0) {
+        CVarRegisterInteger(CVAR_IMGUI_CONTROLLER_NAV, 1);
+    }
 #endif
 }

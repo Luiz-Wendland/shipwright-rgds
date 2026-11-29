@@ -4,9 +4,12 @@
 #include "libultraship/bridge/consolevariablebridge.h"
 #include "ship/Context.h"
 #include "soh/cvar_prefixes.h"
+#include "soh/frame_interpolation.h"
 
 #include "global.h"
 
+#include <cstdlib>
+#include <cstring>
 #include <memory>
 
 namespace {
@@ -41,6 +44,7 @@ void DualScreenHUD_InitFramebuffer(void) {
         // Fixed 320x240 4:3 HUD framebuffer (resize=false, forceFixedAspect=true)
         // so it never scales to the stacked window dimensions.
         sHudFramebufferId = interpreter->CreateFrameBuffer(kHudWidth, kHudHeight, kHudWidth, kHudHeight, false, true);
+        interpreter->SetSecondaryFrameBuffer(DualScreenHUD_IsActive() ? sHudFramebufferId : -1);
     }
 }
 
@@ -49,6 +53,10 @@ bool DualScreenHUD_BeginHudPass(void) {
         return true;
     }
     if (!DualScreenHUD_IsActive() || gPlayState == nullptr) {
+        auto interpreter = GetInterpreter();
+        if (interpreter != nullptr) {
+            interpreter->SetSecondaryFrameBuffer(-1);
+        }
         return false;
     }
 
@@ -57,6 +65,7 @@ bool DualScreenHUD_BeginHudPass(void) {
     if (interpreter == nullptr || sHudFramebufferId < 0) {
         return false;
     }
+    interpreter->SetSecondaryFrameBuffer(sHudFramebufferId);
 
     sSavedAspectRatio = interpreter->mCurDimensions.aspect_ratio;
     interpreter->mCurDimensions.aspect_ratio = static_cast<float>(kHudWidth) / static_cast<float>(kHudHeight);
@@ -137,8 +146,13 @@ void DualScreenHUD_EndHudPass(void) {
     sHudPassPaused = false;
 }
 
+bool DualScreenHUD_HasStackedPanels(void) {
+    const char* panels = std::getenv("SDL_BANANA_PANELS");
+    return panels != nullptr && std::strcmp(panels, "stack") == 0;
+}
+
 bool DualScreenHUD_IsActive(void) {
-    return CVarGetInteger(CVAR_ENHANCEMENT("DualScreenHUD"), 1) != 0;
+    return DualScreenHUD_HasStackedPanels() && CVarGetInteger(CVAR_ENHANCEMENT("DualScreenHUD"), 1) != 0;
 }
 
 int32_t DualScreenHUD_GetFramebufferId(void) {
