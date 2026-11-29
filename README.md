@@ -1,23 +1,30 @@
-# Shipwright — BananaOS RG DS / RG DS Plus port
+<h1 align="center">Shipwright RGDS</h1>
 
-This is a fork of [HarbourMasters/Shipwright](https://github.com/HarbourMasters/Shipwright)
-for Anbernic RG DS / RG DS Plus handhelds running BananaOS (AArch64 / Cortex-A55,
-OpenGL ES, stacked dual panels). It keeps the upstream decompilation and
-enhancement tree, vendors `libultraship` (Kenix3/libultraship `da6daf1`) with the
-BananaOS Fast3D, panel-compositing, diagnostics and vertex-streaming changes, and
-produces a standalone `soh.elf` in CI.
+<p align="center">
+  Experimental native ARM64 port of Ship of Harkinian for Anbernic RG DS and RG DS Plus.
+</p>
 
-**What this repository contains:** source code, asset YAML, build scripts and CI
-configuration only. It does **not** contain a ROM dump, `.otr`/`.o2r` game
-archives, save files, firmware images, firmware-provided EGL/GLES/SDL libraries,
-a cross toolchain, or any credentials. Those must be supplied by the player on
-the device from their own legally acquired copy of the game.
+<p align="center">
+  <a href="docs/installation.md">Installation</a> ·
+  <a href="docs/controls.md">Controls</a> ·
+  <a href="docs/BUILDING.md">Building</a>
+</p>
 
-## Building / downloading the ARM64 ELF
+## Development Status
 
-`.github/workflows/build-arm64.yml` builds the ELF on a public GitHub-hosted
-AArch64 runner from public package sources. It runs on pushes and pull requests
-against `main` and can also be started manually (`workflow_dispatch`).
+Shipwright RGDS targets BananaOS and a dedicated lower-screen interface for Ocarina of Time.
+This branch carries the BananaOS RG DS port source on top of the upstream engine baseline:
+`libultraship` is vendored (`da6daf1`) with the port's Fast3D, stacked-panel, telemetry,
+vertex-streaming and F3DVtx diagnostics changes. Device support is experimental.
+
+<!-- Add paired RG DS hardware captures after a build can be cited. -->
+
+## ARM64 ELF build
+
+`.github/workflows/build-arm64.yml` builds `soh.elf` on a public GitHub-hosted AArch64 runner
+from public package sources. It runs on pushes and pull requests against `main` and can also
+be started manually (`workflow_dispatch`). No ROM, OTR/O2R archive, save file, firmware image,
+firmware-provided EGL/GLES/SDL library, toolchain binary or credential is required or published.
 
 The artifact `soh-bananaos-rgds-aarch64` contains:
 
@@ -25,121 +32,29 @@ The artifact `soh-bananaos-rgds-aarch64` contains:
 * `SHA256SUMS` — checksum of that ELF;
 * `elf-info.txt` — `file` output used by the CI verification step.
 
-The workflow builds only the `soh` target; no ROM or OTR/O2R extraction is
-involved. At runtime the port expects the BananaOS system libraries (SDL2, EGL,
-GLESv2) and a legally extracted OTR/O2R set placed next to the executable.
+The workflow builds only the `soh` target; no ROM or OTR/O2R extraction is involved. At runtime
+the port expects the BananaOS system libraries (SDL2, EGL, GLESv2) and a legally extracted
+OTR/O2R set placed next to the executable. Optional runtime gates:
+`SOH_BANANA_PANELS=stack`, `SOH_BANANA_VBO_MODE` (`baseline`, `map`, `ring`, `ring-unsync`,
+`persistent`), `SOH_BANANA_DIAG=1`, `SOH_BANANA_PROFILE=2`.
 
-Optional runtime gates used by this port (set as environment variables):
-`SOH_BANANA_PANELS=stack`, `SOH_BANANA_VBO_MODE` (`baseline`, `map`, `ring`,
-`ring-unsync`, `persistent`), `SOH_BANANA_DIAG=1`, `SOH_BANANA_PROFILE=2`.
+## Compatibility
 
-## Credits and licensing
+| Target | Status |
+| --- | --- |
+| RG DS Plus with BananaOS | Experimental target |
+| RG DS with BananaOS | Experimental target, hardware verification pending |
 
-Upstream credits and asset licensing are preserved in `CREDITS.md`,
-`ASSETS-LICENSE.md`, `docs/CREDITS.md` and `THIRD_PARTY_NOTICES.md`. No
-third-party binary library is redistributed from this repository.
+## Installation
 
----
+A public BananaOS package is pending. A compatible, legally obtained game dump is required to generate the game's asset archive. See [Installation](docs/installation.md) for the asset and update paths.
 
-![Ship of Harkinian](docs/shiptitle.darkmode.png#gh-dark-mode-only)
-![Ship of Harkinian](docs/shiptitle.lightmode.png#gh-light-mode-only)
+## Credits
 
-* [Website](https://www.harbourmasters.org)
-* [Discord](https://discord.com/invite/harbourmasters)
+- [Harbour Masters / Shipwright](https://github.com/HarbourMasters/Shipwright) maintains Ship of Harkinian.
+- [zeldaret/oot](https://github.com/zeldaret/oot) provides the Ocarina of Time decompilation.
+- [libultraship](https://github.com/kenix3/libultraship) provides the engine and Fast3D renderer.
+- [Torch](https://github.com/HarbourMasters/Torch) provides the ROM extraction tools.
+- [BananaLinux](https://github.com/JorreFog/BananaLinux) provides the target firmware and SDL panel support.
 
-If you're having any trouble after reading through this `README`, feel free to ask for help in the Support text channels. Please keep in mind that we do not condone piracy.
-
-Ship of Harkinian includes original assets made by its contributors. See [ASSETS-LICENSE.md](ASSETS-LICENSE.md) for how they may be used, and [CREDITS.md](CREDITS.md) for who made them.
-
-# Quick Start
-
-The Ship does not include any of the original game's copyright assets.  You are required to provide a supported copy of the game.
-
-### 1. Verify your ROM dump
-You can verify you have dumped a supported copy of the game by using the compatibility checker at https://ship.equipment/. If you'd prefer to manually validate your ROM dump, you can cross-reference its `sha1` hash with the hashes [here](docs/supportedHashes.json).
-
-### 2. Download The Ship of Harkinian from [Releases](https://github.com/HarbourMasters/Shipwright/releases)
-
-### 3. Launch the Game!
-#### Windows
-* Extract the zip
-* Launch `soh.exe`
-
-#### Linux
-* Execute `soh.appimage`.  You may have to `chmod +x` the appimage via terminal.
-* When prompted, select your supported copy of the game.
-* Saves, settings and `oot.o2r` are stored in `~/.local/share/soh/`. If the folder you launch from already has `shipofharkinian.json`, `oot.o2r` or `oot-mq.o2r`, that folder is used instead. Set `SHIP_HOME` to choose another folder.
-
-#### macOS
-* Run `soh.app`. When prompted, select your supported copy of the game.
-* You should see a notification saying `Processing OTR`, then, once the process is complete, you should get a notification saying `OTR Successfully Generated`, then the game should start.
-
-### 4. Play!
-
-Congratulations, you are now sailing with the Ship of Harkinian! Have fun!
-
-# Configuration
-
-### Default keyboard configuration
-| N64 | A | B | Z | Start | Analog stick | C buttons | D-Pad |
-| - | - | - | - | - | - | - | - |
-| Keyboard | X | C | Z | Space | WASD | Arrow keys | TFGH |
-
-### Other shortcuts
-| Keys | Action |
-| - | - |
-| ESC | Toggle menu |
-| F2 | Toggle capture mouse input |
-| F5 | Save state |
-| F6 | Change state |
-| F7 | Load state |
-| F9 | Toggle Text-to-Speech |
-| F11 | Fullscreen |
-| Tab | Toggle Alternate assets |
-| Ctrl+R | Reset |
-
-# Project Overview
-Ship of Harkinian (SOH) is built atop a custom library dubbed libultraship (LUS). Back in the N64 days, there was an SDK distributed to developers named libultra; LUS is designed to mimic the functionality of libultra on modern hardware. In addition, we are dependent on the source code provided by the OOT decompilation project.
-
-In order for the game to function, you will require a **legally acquired** ROM for Ocarina of Time. Click [here](https://ship.equipment/) to check the compatibility of your specific ROM. Any copyrighted assets are extracted from the ROM and reformatted as a .o2r archive file which the code uses.
-
-### Graphics Backends
-Currently, there are three rendering APIs supported: DirectX11 (Windows), OpenGL (all platforms), and Metal (MacOS). You can change which API to use in the `Settings` menu of the menubar, which requires a restart.  If you're having an issue with crashing, you can change the API in the `shipofharkinian.json` file by finding the line `gfxbackend:""` and changing the value to `sdl` for OpenGL. DirectX 11 is the default on Windows.
-
-# Custom Assets
-
-Custom assets are packed in `.otr` and `.o2r` archive files. To use custom assets, place them in the `mods` folder.
-
-If you're interested in creating and/or packing your own custom asset `.otr` or `.o2r` files, check out the following tools:
-* [**retro - OTR generator**](https://github.com/HarbourMasters64/retro)
-* [**fast64 - Blender plugin**](https://github.com/HarbourMasters/fast64)
-
-# Development
-### Building
-
-If you want to manually compile SoH, please consult the [building instructions](docs/BUILDING.md).
-
-### Playtesting
-If you want to playtest a continuous integration build, you can find them at the links below. Keep in mind that these are for playtesting only, and you will likely encounter bugs and possibly crashes. 
-
-* [Windows](https://nightly.link/HarbourMasters/Shipwright/workflows/generate-builds/develop/soh-windows.zip)
-* [macOS](https://nightly.link/HarbourMasters/Shipwright/workflows/generate-builds/develop/soh-mac.zip)
-* [Linux X86_64](https://nightly.link/HarbourMasters/Shipwright/workflows/generate-builds/develop/soh-linux-x86_64.zip)
-* [Linux ARM](https://nightly.link/HarbourMasters/Shipwright/workflows/generate-builds/develop/soh-linux-aarch64.zip)
-
-### Further Reading
-More detailed documentation can be found in the 'docs' directory, including the aforementioned [building instructions](docs/BUILDING.md).
-
-* [Credits](docs/CREDITS.md)
-* [Custom Music](docs/CUSTOM_MUSIC.md)
-* [Formatting](docs/FORMATTING.md)
-* [Controller Mapping](docs/GAME_CONTROLLER_DB.md)
-* [Modding](docs/MODDING.md)
-* [Versioning](docs/VERSIONING.md)
-
-<a href="https://github.com/Kenix3/libultraship/">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="./docs/poweredbylus.darkmode.png">
-    <img alt="Powered by libultraship" src="./docs/poweredbylus.lightmode.png">
-  </picture>
-</a>
+See the [project credits](docs/CREDITS.md), [original artwork credits](CREDITS.md), [asset license](ASSETS-LICENSE.md), [baseline notices](NOTICE-THIRD-PARTY.md) and [vendored-source notices](THIRD_PARTY_NOTICES.md).

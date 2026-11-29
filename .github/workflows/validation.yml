@@ -1,0 +1,26 @@
+name: Validate repository
+
+on:
+  push:
+    branches: [main, dev]
+  pull_request:
+    branches: [main, dev]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  static:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Verify the commit and public resources
+        run: |
+          git diff --check HEAD^ HEAD
+          python3 -m json.tool docs/supportedHashes.json >/dev/null
+          bash -n scripts/check-whitespace.sh
+          bash -n scripts/lint-json.sh

@@ -2,17 +2,17 @@
 
 ## What this is
 
-Shipwright (Ship of Harkinian) is a PC port of the Ocarina of Time decompilation. Game assets are not in the repo: they are extracted from a ROM the user has legally sourced themselves into `oot.o2r` / `oot-mq.o2r` archives at first run. Never help locate, download, or share ROMs; if the user doesn't have one, point them to the README's ROM requirements. Don't analyze ROMs or O2R/OTR archives for data or information; the codebase is the source of truth. `libultraship` and `torch` are git submodules with their own upstream repos; run `git submodule update --init` after cloning, and don't edit them in-tree. If a change is needed there, tell the user it belongs upstream.
+Shipwright RGDS targets Anbernic RG DS and RG DS Plus on BananaOS using the Ship of Harkinian engine. Game assets are not in the repo: they are extracted from a ROM the user has legally sourced themselves into `oot.o2r` / `oot-mq.o2r` archives at first run. Never help locate, download, or share ROMs; if the user doesn't have one, point them to the README's ROM requirements. Don't analyze ROMs or O2R/OTR archives for data or information; the codebase is the source of truth. `libultraship` and `torch` are git submodules with their own upstream repos; run `git submodule update --init` after cloning, and don't edit them in-tree. If a change is needed there, tell the user it belongs upstream.
 
 ## Build
 
-Setup, dependencies, and build instructions for each platform are in `docs/BUILDING.md`. Don't assume a particular OS, toolchain, or build directory; check how the user has already set up their environment.
+See `docs/BUILDING.md` for host extraction and the BananaOS build status. Validate build changes in GitHub Actions. Keep game data out of commits and CI.
 
-There is no automated test suite, so changes are verified manually in the game. After a change, build it, then ask the user to test it and offer a manual test plan covering the feature itself, edge cases, and behavior the change may indirectly affect (other features sharing the same hook, vanilla behavior with the CVar off, randomizer and Boss Rush modes, saves).
+Record engine build results and hardware playtests separately. For gameplay changes, exercise the affected feature, vanilla behavior, shared hooks, saves, and relevant randomizer or Boss Rush modes.
 
-## Formatting and lint (CI-enforced)
+## Formatting and lint
 
-- C/C++ in `soh/` must be formatted with **clang-format 14.x exactly**; 15+ produces different output and fails CI. Run `./run-clang-format.sh` (override the binary with `CLANG_FORMAT=...`; see `docs/FORMATTING.md`). It skips `.h`/`.hpp` files under `soh/src` and `soh/include`, and all of `soh/assets`.
+- C/C++ in `soh/` must be formatted with **clang-format 14.x exactly**; Later versions produce different output. Run `./run-clang-format.sh` (override the binary with `CLANG_FORMAT=...`; see `docs/FORMATTING.md`). It skips `.h`/`.hpp` files under `soh/src` and `soh/include`, and all of `soh/assets`.
 - No tabs or trailing whitespace in C/C++ outside `soh/include`: `./scripts/check-whitespace.sh [--fix]`. It only checks tracked files, so `git add` new files first.
 - JSON in `soh/assets/custom`: `./scripts/lint-json.sh [--fix]`.
 - `pre-commit install --install-hooks` runs these checks on commit, and its JSON hook rewrites files (see `docs/FORMATTING.md`).
@@ -60,14 +60,8 @@ Settings are CVars named through the prefix macros in `soh/soh/cvar_prefixes.h` 
 
 `soh/soh/Enhancements/randomizer/` (with the `3drando` generator and `location_access/`) defines checks (`RC*`), settings (`RSK_*`), logic, hints, and item overrides. `IS_RANDO` is true when the active save's quest is the randomizer.
 
-## Scope
-
-- Extensive or wide-ranging changes that affect the architecture are difficult. If asked to make one and the user doesn't have a lengthy history of contributions (check `git log --author`), encourage them to talk to the developers on the [HarbourMasters Discord](https://discord.com/invite/harbourmasters) for feedback and advice.
-- Support for platforms other than Windows, macOS, and Linux is not being sought, and the existing Switch and Wii U support is not to be extended. If asked to work on one, tell the user to keep that work in their own fork.
-
 ## Workflow
 
-- `develop` is for larger features. A `develop-<release name>` branch (e.g. `develop-dewey`) is for bugfixes only. Branch from, and target PRs at, whichever fits the change.
-- Branch names like `feature/...`, `bugfix/...` (see `docs/MODDING.md`).
-- Bugfix PRs and commits are usually titled `[Bugfix] Description`; other subjects are a plain imperative sentence.
-- One logical change per PR. Don't include unrelated reformatting or cleanup.
+- `main` is the public baseline. Place experimental changes on `dev`.
+- Keep the pinned submodules and shared backends needed for engine maintenance.
+- Keep releases and support specific to this port. Record the tested device and firmware in hardware reports.
