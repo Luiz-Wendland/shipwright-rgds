@@ -2,10 +2,29 @@
 
 function(patch)
     execute_process(
-        COMMAND git apply ${patch_file}
+        COMMAND git apply --ignore-whitespace ${patch_file}
         RESULT_VARIABLE ret
-        ERROR_QUIET
+        ERROR_VARIABLE err
     )
+    if(NOT ret EQUAL 0)
+        # Older git releases reject some of the mixed-line-ending patches in
+        # this tree; try a three-way merge before falling back to GNU patch.
+        execute_process(
+            COMMAND git apply --ignore-whitespace --3way ${patch_file}
+            RESULT_VARIABLE ret
+            ERROR_VARIABLE err
+        )
+    endif()
+    if(NOT ret EQUAL 0)
+        execute_process(
+            COMMAND patch -p1 --batch --forward -i ${patch_file}
+            RESULT_VARIABLE ret
+            ERROR_VARIABLE err
+        )
+    endif()
+    if(NOT ret EQUAL 0)
+        message(STATUS "Patch command output: ${err}")
+    endif()
     set(ret ${ret} PARENT_SCOPE)
 endfunction()
 
