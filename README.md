@@ -35,4 +35,4 @@ A public BananaOS package is pending. A compatible, legally obtained game dump i
 - [Torch](https://github.com/HarbourMasters/Torch) provides the ROM extraction tools.
 - [BananaLinux](https://github.com/JorreFog/BananaLinux) provides the target firmware and SDL panel support.
 
-See the [project credits](docs/CREDITS.md), [original artwork credits](CREDITS.md) [asset license](ASSETS-LICENSE.md) and [third-party notices](NOTICE-THIRD-PARTY.md).
+See the [project credits](docs/CREDITS.md), [original artwork credits](CREDITS.md), [asset license](ASSETS-LICENSE.md) and [third-party notices](NOTICE-THIRD-PARTY.md).
