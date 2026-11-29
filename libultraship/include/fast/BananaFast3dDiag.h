@@ -57,6 +57,13 @@ inline unsigned GpuSampleEvery() {
     return every;
 }
 
+// Transform-clock cadence for GfxSpVertex; the clock is read only on sampled
+// batches and only for the transform loop itself.
+inline unsigned VtxSampleEvery() {
+    static const unsigned every = ReadSampleEvery("SOH_BANANA_DIAG_VTX_SAMPLE", 8);
+    return every;
+}
+
 inline constexpr uint64_t kFnvBasis = 1469598103934665603ULL;
 inline constexpr uint64_t kFnvPrime = 1099511628211ULL;
 inline constexpr int kSubframeSlots = 8;
@@ -84,6 +91,15 @@ struct SubframeStats {
     uint64_t bytes = 0;
     uint64_t triangles = 0;
     uint64_t fingerprint = kFnvBasis; // accumulated over the reporting window
+
+    // F3DVtx (pre-transform) accounting, accumulated per subframe index.
+    uint64_t verticesLoaded = 0;
+    uint64_t verticesDrawn = 0;
+    uint64_t vtxRawBytes = 0;
+    uint64_t vtxFinalBytes = 0;
+    uint64_t vtxRawHash = kFnvBasis;
+    uint64_t vtxMatrixHash = kFnvBasis;
+    uint64_t vtxLightHash = kFnvBasis;
 };
 
 // All fields are written on the render thread only; no atomics needed.
@@ -120,6 +136,11 @@ struct State {
     uint64_t fenceSignaled = 0;
     uint64_t peakRunBytes = 0;
 
+    // F3DVtx transform instrumentation (opt-in, sampled clock only).
+    uint64_t vtxSpCalls = 0;
+    uint64_t vtxTransformSamples = 0;
+    double vtxTransformMs = 0.0;
+
     SubframeStats subframes[kSubframeSlots];
     uint64_t subframeOverflow = 0;
 
@@ -128,6 +149,12 @@ struct State {
     int previousIndex = -1;
     uint64_t tickHashes[kSubframeSlots] = {};
     uint64_t lastTickHashes[kSubframeSlots] = {};
+    // Per-tick raw-vertex hashes/counts, mirrored at the next tick boundary so
+    // subframe reuse can be compared inside one tick (not across the 3 s window).
+    uint64_t vtxTickRawHashes[kSubframeSlots] = {};
+    uint64_t lastVtxTickRawHashes[kSubframeSlots] = {};
+    uint64_t vtxTickVertices[kSubframeSlots] = {};
+    uint64_t lastVtxTickVertices[kSubframeSlots] = {};
     int lastTickCount = 0;
     int tickCount = 0;
 };
@@ -186,6 +213,43 @@ inline void RecordPeakRunBytes(uint64_t bytes) {
     if (bytes > s.peakRunBytes) s.peakRunBytes = bytes;
 }
 
+// Called once per GfxSpVertex batch with a cheap hash of the *raw* F3DVtx
+// bytes and of the effective matrix/light state. No large matrix is copied.
+inline void RecordVtxBatch(uint64_t vertices, uint64_t rawBytes, uint64_t rawHash, uint64_t matrixHash,
+                           uint64_t lightHash) {
+    State& s = Store();
+    const int idx = s.currentIndex;
+    if (idx >= 0 && idx < kSubframeSlots) {
+        SubframeStats& sf = s.subframes[idx];
+        sf.verticesLoaded += vertices;
+        sf.vtxRawBytes += rawBytes;
+        sf.vtxRawHash = Mix(Mix(sf.vtxRawHash, rawHash), vertices);
+        sf.vtxMatrixHash = Mix(sf.vtxMatrixHash, matrixHash);
+        sf.vtxLightHash = Mix(sf.vtxLightHash, lightHash);
+        s.vtxTickRawHashes[idx] = Mix(Mix(s.vtxTickRawHashes[idx], rawHash), vertices);
+        s.vtxTickVertices[idx] += vertices;
+    }
+}
+
+inline void RecordVtxDraw(uint64_t drawnVertices, uint64_t finalBytes) {
+    State& s = Store();
+    const int idx = s.currentIndex;
+    if (idx >= 0 && idx < kSubframeSlots) {
+        SubframeStats& sf = s.subframes[idx];
+        sf.verticesDrawn += drawnVertices;
+        sf.vtxFinalBytes += finalBytes;
+    }
+}
+
+inline void RecordVtxTransform(double ms, bool sampled) {
+    State& s = Store();
+    ++s.vtxSpCalls;
+    if (sampled) {
+        s.vtxTransformMs += ms;
+        ++s.vtxTransformSamples;
+    }
+}
+
 inline int ClampIndex(int index) {
     if (index < 0) return 0;
     if (index >= kSubframeSlots) return kSubframeSlots - 1;
@@ -200,6 +264,10 @@ inline void SetCurrentIndex(int index) {
         for (int i = 0; i < kSubframeSlots; ++i) {
             s.lastTickHashes[i] = s.tickHashes[i];
             s.tickHashes[i] = kFnvBasis;
+            s.lastVtxTickRawHashes[i] = s.vtxTickRawHashes[i];
+            s.vtxTickRawHashes[i] = kFnvBasis;
+            s.lastVtxTickVertices[i] = s.vtxTickVertices[i];
+            s.vtxTickVertices[i] = 0;
         }
         s.lastTickCount = s.previousIndex + 1 <= kSubframeSlots ? s.previousIndex + 1 : kSubframeSlots;
         s.tickCount = 0;
@@ -341,6 +409,9 @@ inline State Consume() {
     live.fencePolls = 0;
     live.fenceSignaled = 0;
     live.peakRunBytes = 0;
+    live.vtxSpCalls = 0;
+    live.vtxTransformSamples = 0;
+    live.vtxTransformMs = 0.0;
     for (int i = 0; i < kSubframeSlots; ++i) live.subframes[i] = SubframeStats{};
     live.subframeOverflow = 0;
     return out;
@@ -456,6 +527,69 @@ inline void ReportIfDue() {
                 intervalMs, s.streamDraws, static_cast<double>(s.streamBytes) / 1024.0, s.streamMaps,
                 s.streamSubDataCalls, s.streamFallbacks, s.streamWraps, s.streamRetires, s.streamDeletes,
                 s.fenceCreates, s.fencePolls, s.fenceSignaled, static_cast<double>(s.peakRunBytes) / 1024.0);
+
+    uint64_t vtxLoaded = 0, vtxDrawn = 0, vtxRawBytes = 0, vtxFinalBytes = 0;
+    char states[512];
+    size_t statesUsed = 0;
+    for (int i = 0; i < kSubframeSlots; ++i) {
+        const SubframeStats& sf = s.subframes[i];
+        vtxLoaded += sf.verticesLoaded;
+        vtxDrawn += sf.verticesDrawn;
+        vtxRawBytes += sf.vtxRawBytes;
+        vtxFinalBytes += sf.vtxFinalBytes;
+        if (sf.runs == 0) continue;
+        const int written = std::snprintf(states + statesUsed, sizeof(states) - statesUsed,
+                                          " %d:[m%016llx,l%016llx]", i,
+                                          static_cast<unsigned long long>(sf.vtxMatrixHash),
+                                          static_cast<unsigned long long>(sf.vtxLightHash));
+        if (written < 0 || static_cast<size_t>(written) >= sizeof(states) - statesUsed) {
+            statesUsed = sizeof(states);
+            break;
+        }
+        statesUsed += static_cast<size_t>(written);
+    }
+    if (statesUsed >= sizeof(states)) states[sizeof(states) - 1] = '\0';
+    const double rawPerVertex = vtxLoaded ? static_cast<double>(vtxRawBytes) / static_cast<double>(vtxLoaded) : 0.0;
+    const double finalPerVertex = vtxDrawn ? static_cast<double>(vtxFinalBytes) / static_cast<double>(vtxDrawn) : 0.0;
+    const double transformPerCall =
+        s.vtxTransformSamples ? s.vtxTransformMs / static_cast<double>(s.vtxTransformSamples) : 0.0;
+    SPDLOG_INFO("Banana F3DVtx transform ({:.0f}ms window): {} loaded vs {} drawn vertices, raw {:.1f} KiB "
+                "({:.1f} B/vtx) -> VBO {:.1f} KiB ({:.1f} B/drawn vtx, expansion {:.2f}x); {} SpVertex batches, "
+                "transform {:.3f} ms/batch ({} sampled 1/{}); matrix/light states{}",
+                intervalMs, vtxLoaded, vtxDrawn, vtxRawBytes / 1024.0, rawPerVertex, vtxFinalBytes / 1024.0,
+                finalPerVertex, rawPerVertex > 0.0 ? finalPerVertex / rawPerVertex : 0.0, s.vtxSpCalls,
+                transformPerCall, s.vtxTransformSamples, VtxSampleEvery(), states);
+
+    uint64_t reusedVertices = 0, comparableVertices = 0;
+    char reuse[512];
+    size_t reuseUsed = 0;
+    for (int i = 1; i < s.lastTickCount && i < kSubframeSlots; ++i) {
+        const uint64_t baseVertices = s.lastVtxTickVertices[0];
+        const uint64_t otherVertices = s.lastVtxTickVertices[i];
+        const bool same = baseVertices != 0 && otherVertices == baseVertices &&
+                          s.lastVtxTickRawHashes[i] == s.lastVtxTickRawHashes[0];
+        if (same) {
+            reusedVertices += otherVertices;
+            comparableVertices += otherVertices;
+        } else if (otherVertices != 0) {
+            comparableVertices += otherVertices;
+        }
+        const int written = std::snprintf(reuse + reuseUsed, sizeof(reuse) - reuseUsed,
+                                          " %d:%s(%llu vtx)", i, same ? "same" : "diff",
+                                          static_cast<unsigned long long>(otherVertices));
+        if (written < 0 || static_cast<size_t>(written) >= sizeof(reuse) - reuseUsed) {
+            reuseUsed = sizeof(reuse);
+            break;
+        }
+        reuseUsed += static_cast<size_t>(written);
+    }
+    if (reuseUsed >= sizeof(reuse)) reuse[sizeof(reuse) - 1] = '\0';
+    SPDLOG_INFO("Banana F3DVtx raw reuse (last tick): {:.1f}% of subframe vertices match index 0 "
+                "({} of {}), per index{}",
+                comparableVertices ? 100.0 * static_cast<double>(reusedVertices) /
+                                         static_cast<double>(comparableVertices)
+                                   : 0.0,
+                reusedVertices, comparableVertices, reuse);
 }
 
 } // namespace BananaFast3dDiag

@@ -178,6 +178,8 @@ struct Fast3dDetailSample {
     std::array<ShadowEvent, 128> shadowEvents{};
 };
 static thread_local Fast3dDetailSample sFast3dDetailSample;
+// F3DVtx transform instrumentation cadence (opt-in; zero clocks when off).
+static thread_local uint64_t sVtxDiagBatchCounter = 0;
 
 // Set a cached pointer to the instance so we don't need to go through the window every time
 void GfxSetInstance(std::shared_ptr<Interpreter> gfx) {
@@ -213,6 +215,12 @@ void Interpreter::Flush() {
             const auto drawStart = sFast3dDetailSample.active ? std::chrono::steady_clock::now()
                                                                : std::chrono::steady_clock::time_point{};
             mRapi->DrawTriangles(mBufVbo, mBufVboLen, mBufVboNumTris);
+            if (BananaFast3dDiag::Enabled()) {
+                // Final VBO volume for the batch: triangles*3 vertices and the
+                // actual float count emitted (stride already included).
+                BananaFast3dDiag::RecordVtxDraw(static_cast<uint64_t>(mBufVboNumTris) * 3u,
+                                                static_cast<uint64_t>(mBufVboLen) * sizeof(float));
+            }
             if (sFast3dDetailSample.active) {
                 sFast3dDetailSample.drawWallMs +=
                     std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - drawStart).count();
@@ -1659,6 +1667,56 @@ void Interpreter::AdjustWidthHeightForScale(uint32_t& width, uint32_t& height, u
 }
 
 void Interpreter::GfxSpVertex(size_t n_vertices, size_t dest_index, const F3DVtx* vertices) {
+    const bool vtxDiag = BananaFast3dDiag::Enabled();
+    const bool vtxSampled = vtxDiag && ((++sVtxDiagBatchCounter % BananaFast3dDiag::VtxSampleEvery()) == 0);
+    const auto vtxStart = vtxSampled ? BananaFast3dDiag::Clock::now() : BananaFast3dDiag::Clock::time_point{};
+
+    // Effective matrix/light state: hash the bits in place, never copy the
+    // matrix. geometry_mode + light coefficient counts identify the lighting
+    // configuration without touching vertex output.
+    uint64_t vtxMatrixHash = BananaFast3dDiag::kFnvBasis;
+    uint64_t vtxLightHash = BananaFast3dDiag::kFnvBasis;
+    if (vtxDiag) {
+        for (int row = 0; row < 4; ++row) {
+            for (int col = 0; col < 4; ++col) {
+                uint32_t bits = 0;
+                std::memcpy(&bits, &mRsp->MP_matrix[row][col], sizeof(bits));
+                vtxMatrixHash = BananaFast3dDiag::Mix(vtxMatrixHash, bits);
+            }
+        }
+        vtxLightHash = BananaFast3dDiag::Mix(vtxLightHash, static_cast<uint64_t>(mRsp->geometry_mode));
+        vtxLightHash = BananaFast3dDiag::Mix(vtxLightHash, static_cast<uint64_t>(mRsp->current_num_lights));
+        for (int light = 0; light < mRsp->current_num_lights; ++light) {
+            for (int axis = 0; axis < 3; ++axis) {
+                vtxLightHash = BananaFast3dDiag::Mix(
+                    vtxLightHash, static_cast<uint64_t>(static_cast<int64_t>(mRsp->current_lights_coeffs[light][axis])));
+            }
+        }
+        if (mRsp->current_num_lights > 0) {
+            const F3DLight_t& ambient = mRsp->current_lights[mRsp->current_num_lights - 1].l;
+            vtxLightHash = BananaFast3dDiag::Mix(vtxLightHash, static_cast<uint64_t>(ambient.col[0]) << 16 |
+                                                                  static_cast<uint64_t>(ambient.col[1]) << 8 |
+                                                                  static_cast<uint64_t>(ambient.col[2]));
+        }
+    }
+
+    // Raw F3DVtx bytes are 16 per vertex. The FNV hash is aggregated per
+    // subframe index (and per tick) so identical subframes can be compared.
+    const auto recordVtxBatch = [&](size_t loaded) {
+        if (!vtxDiag) return;
+        uint64_t rawHash = BananaFast3dDiag::kFnvBasis;
+        const uint32_t* words = reinterpret_cast<const uint32_t*>(vertices);
+        const size_t wordCount = loaded * (sizeof(F3DVtx) / sizeof(uint32_t));
+        for (size_t word = 0; word < wordCount; ++word) {
+            rawHash = BananaFast3dDiag::Mix(rawHash, words[word]);
+        }
+        BananaFast3dDiag::RecordVtxBatch(static_cast<uint64_t>(loaded),
+                                         static_cast<uint64_t>(loaded) * sizeof(F3DVtx), rawHash, vtxMatrixHash,
+                                         vtxLightHash);
+        BananaFast3dDiag::RecordVtxTransform(
+            vtxSampled ? BananaFast3dDiag::Milli(BananaFast3dDiag::Clock::now() - vtxStart).count() : 0.0, vtxSampled);
+    };
+
     // The active framebuffer and dimensions are constant for this vertex batch.
     // Keep the original operation order for each x value: multiply by 4/3,
     // then divide by the aspect ratio (combining these can change rounding).
@@ -1675,6 +1733,7 @@ void Interpreter::GfxSpVertex(size_t n_vertices, size_t dest_index, const F3DVtx
         struct LoadedVertex* d = &mRsp->loaded_vertices[dest_index];
 
         if (v == nullptr) {
+            recordVtxBatch(i);
             return;
         }
 
@@ -1856,6 +1915,7 @@ void Interpreter::GfxSpVertex(size_t n_vertices, size_t dest_index, const F3DVtx
             d->color.a = v->cn[3];
         }
     }
+    recordVtxBatch(n_vertices);
 }
 
 void Interpreter::GfxSpModifyVertex(uint16_t vtx_idx, uint8_t where, uint32_t val) {
