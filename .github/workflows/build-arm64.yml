@@ -1,8 +1,10 @@
 name: build-arm64
 
 # Build the BananaOS RG DS / RG DS Plus (AArch64) soh.elf from source only.
-# No ROM, O2R/OTR archive, save file, firmware image or firmware library is
-# required or shipped by this workflow.
+# No ROM, O2R/OTR archive or save file is required or shipped by this workflow.
+# The cross compiler/sysroot and the two device-provided shared libraries come
+# from public, SHA-256 pinned artifacts (Bootlin toolchain; BananaOS firmware
+# image used only to extract libSDL2/libGLESv2 and their runtime dependencies).
 
 on:
   push:
@@ -20,8 +22,12 @@ concurrency:
 
 jobs:
   build:
+    # Keep this exact name: it is a required status check on main.
+    # The runner itself is x86_64; AArch64 code is produced by the pinned
+    # Bootlin cross toolchain below (a native Ubuntu 22.04 ARM runner has
+    # glibc 2.35 and no arc4random, which cannot host this toolchain).
     name: AArch64 ELF (Ubuntu ARM runner)
-    runs-on: ubuntu-22.04-arm
+    runs-on: ubuntu-22.04
     env:
       DEBIAN_FRONTEND: noninteractive
     steps:
@@ -31,26 +37,56 @@ jobs:
           submodules: recursive
           fetch-depth: 1
 
-      - name: Install build dependencies
+      - name: Install cross-build dependencies
         run: |
           sudo apt-get update
-          # Deliberately NOT installed: libzip-dev, libsdl2-net-dev, libogg-dev,
-          # libvorbis-dev, libopus-dev, libopusfile-dev, libtinyxml2-dev.
-          # Those would be found as shared host libraries and end up in
-          # DT_NEEDED (libzip.so.4 and libSDL2_net-2.0.so.0 do not exist on
-          # BananaOS). Static copies are built from public sources below.
           sudo apt-get install -y --no-install-recommends \
-            libusb-dev libusb-1.0-0-dev libsdl2-dev libpng-dev libglew-dev \
-            nlohmann-json3-dev libspdlog-dev ninja-build libespeak-ng-dev \
-            git cmake lsb-release \
-            libgles2-mesa-dev libegl1-mesa-dev libegl1 \
-            pkg-config python3
+            ca-certificates curl xz-utils gzip python3 cmake ninja-build \
+            pkg-config git file binutils squashfs-tools fdisk \
+            libegl-dev libgles-dev
+          # Only architecture-independent Khronos/GLES headers are taken from
+          # the host. No host .so and no host cc/c++ is used for target code.
+
+      - name: Install pinned Bootlin AArch64 toolchain
+        run: |
+          set -euo pipefail
+          # Pinned values from bananaos/build-deps-arm64.sh SDK preparation
+          # (banana-native-ports/scripts/prepare-sdk.sh), same as the
+          # functional local port in soh-rgds/bananaos.
+          TOOLCHAIN_URL="https://toolchains.bootlin.com/downloads/releases/toolchains/aarch64/tarballs/aarch64--glibc--stable-2025.08-1.tar.xz"
+          TOOLCHAIN_SHA256="dfb47eee874eef9e8a7fc042eee4e0a183f444b6bcde6a82fef8f009918389c9"
+          TARBALL="$RUNNER_TEMP/bootlin-aarch64.tar.xz"
+          curl -fL --retry 3 -o "$TARBALL.part" "$TOOLCHAIN_URL"
+          printf '%s  %s\n' "$TOOLCHAIN_SHA256" "$TARBALL.part" | sha256sum -c -
+          mv "$TARBALL.part" "$TARBALL"
+
+          BOOTLIN_ROOT="$GITHUB_WORKSPACE/.bootlin-aarch64"
+          rm -rf "$BOOTLIN_ROOT"
+          mkdir -p "$BOOTLIN_ROOT"
+          tar -xJf "$TARBALL" --strip-components=1 -C "$BOOTLIN_ROOT"
+          test -x "$BOOTLIN_ROOT/bin/aarch64-linux-gcc"
+          test -d "$BOOTLIN_ROOT/aarch64-buildroot-linux-gnu/sysroot"
+
+          # Composite action steps and later job steps are separate shells:
+          # publish the cross toolchain through GITHUB_ENV.
+          {
+            echo "BANANA_BOOTLIN_ROOT=$BOOTLIN_ROOT"
+            echo "PATH=$BOOTLIN_ROOT/bin:$PATH"
+            echo "CC=$BOOTLIN_ROOT/bin/aarch64-linux-gcc"
+            echo "CXX=$BOOTLIN_ROOT/bin/aarch64-linux-g++"
+            echo "AR=$BOOTLIN_ROOT/bin/aarch64-linux-ar"
+            echo "RANLIB=$BOOTLIN_ROOT/bin/aarch64-linux-ranlib"
+            echo "STRIP=$BOOTLIN_ROOT/bin/aarch64-linux-strip"
+          } >> "$GITHUB_ENV"
+          "$BOOTLIN_ROOT/bin/aarch64-linux-gcc" --version | head -1
 
       # Mirrors bananaos/build-deps-arm64.sh from the functional local port,
-      # but with public sources only: everything the device lacks is static.
+      # but every .a is cross-compiled with the Bootlin toolchain and sysroot,
+      # never with the host cc. Device-provided .so files are extracted from
+      # the SHA-256 pinned public firmware image.
       - uses: ./.github/actions/install-bananaos-static-deps
 
-      - name: Configure (OpenGL ES, Release, static third-party deps)
+      - name: Configure (OpenGL ES, Release, cross toolchain)
         run: |
           cmake --no-warn-unused-cli -S . -B build-arm64 -G Ninja \
             -DCMAKE_TOOLCHAIN_FILE="$GITHUB_WORKSPACE/CMake/bananaos-rgds-ci.cmake" \
@@ -58,42 +94,52 @@ jobs:
             -DUSE_OPENGLES=1 \
             -DSOH_RELEASE_OPT_LEVEL=2 \
             -DSOH_DOWNLOAD_GAMECONTROLLER_DB=OFF \
-            -DCMAKE_FIND_ROOT_PATH_MODE_PROGRAM=NEVER \
-            -DCMAKE_FIND_ROOT_PATH_MODE_LIBRARY=ONLY \
-            -DCMAKE_FIND_ROOT_PATH_MODE_INCLUDE=ONLY \
-            -DCMAKE_FIND_ROOT_PATH_MODE_PACKAGE=ONLY \
             -DCMAKE_SKIP_RPATH=ON \
             -DCMAKE_POLICY_VERSION_MINIMUM=3.5
 
       - name: Build soh.elf
         run: cmake --build build-arm64 --target soh -j4
 
-      - name: Verify AArch64 ELF and record checksum
+      - name: Verify AArch64 ELF, exact DT_NEEDED and checksum
         run: |
-          test -s build-arm64/soh/soh.elf
-          file build-arm64/soh/soh.elf | tee elf-info.txt
-          file build-arm64/soh/soh.elf | grep -Eq 'ELF 64-bit.*(ARM aarch64|AArch64)'
-          readelf -h build-arm64/soh/soh.elf | grep -E 'Class:|Data:|Machine:'
-          readelf -h build-arm64/soh/soh.elf | grep -q 'Machine:.*AArch64'
+          set -euo pipefail
+          elf=build-arm64/soh/soh.elf
+          test -s "$elf"
+          file "$elf" | tee elf-info.txt
+          file "$elf" | grep -Eq 'ELF 64-bit.*(ARM aarch64|AArch64)'
+          readelf -h "$elf" | grep -E 'Class:|Data:|Machine:'
+          readelf -h "$elf" | grep -q 'Machine:.*AArch64'
 
           echo "==> DT_NEEDED of soh.elf:"
-          readelf -d build-arm64/soh/soh.elf | grep NEEDED | tee needed.txt
+          readelf -d "$elf" | sed -n 's/.*(NEEDED).*\[\(.*\)\].*/\1/p' \
+            | LC_ALL=C sort > needed.txt
+          cat needed.txt
 
-          # Only SDL2 and GLES are provided by BananaOS. Everything else must
-          # have been linked statically from banana-static-deps.
-          forbidden='libzip\.so|libSDL2_net|libogg\.so|libvorbis|libopusfile|libz\.so|libbz2\.so'
-          if readelf -d build-arm64/soh/soh.elf | grep -E "NEEDED.*($forbidden)"; then
-            echo "ERROR: a host-only shared library leaked into soh.elf" >&2
+          # Exactly the seven libraries BananaOS provides: nothing else may
+          # leak in from the runner (no libzip.so.4, libSDL2_net, libogg, ...).
+          expected="$(mktemp)"
+          trap 'rm -f "$expected"' EXIT
+          cat > "$expected" <<'EOF'
+          ld-linux-aarch64.so.1
+          libGLESv2.so.2
+          libSDL2-2.0.so.0
+          libc.so.6
+          libgcc_s.so.1
+          libm.so.6
+          libstdc++.so.6
+          EOF
+          if ! diff -u "$expected" needed.txt; then
+            echo "ERROR: soh.elf DT_NEEDED must be exactly the 7 BananaOS libraries" >&2
             exit 1
           fi
-          if readelf -d build-arm64/soh/soh.elf | grep -qE 'RPATH|RUNPATH'; then
+          test "$(wc -l < needed.txt)" -eq 7
+
+          if readelf -d "$elf" | grep -Eq '\((RPATH|RUNPATH)\)'; then
             echo "ERROR: soh.elf must not carry an RPATH/RUNPATH" >&2
             exit 1
           fi
-          readelf -d build-arm64/soh/soh.elf | grep -q 'libSDL2-2.0.so.0'
-          readelf -d build-arm64/soh/soh.elf | grep -q 'libGLESv2.so.2'
 
-          sha256sum build-arm64/soh/soh.elf | sed 's|build-arm64/soh/soh.elf|soh.elf|' | tee SHA256SUMS
+          sha256sum "$elf" | sed 's|build-arm64/soh/soh.elf|soh.elf|' | tee SHA256SUMS
 
       - name: Upload ELF artifact
         uses: actions/upload-artifact@v4
