@@ -6,7 +6,7 @@ The public branches contain the Shipwright baseline. Build its host tools to gen
 
 - Use CMake, Ninja, Git and a C/C++ toolchain. The repository records its [minimum compiler versions](../linux-build-deps).
 - Follow the [Shipwright build guide at the baseline revision](https://github.com/HarbourMasters/Shipwright/blob/5b388a253f3e234e380d18f5db2a2b366b63f26e/docs/BUILDING.md) for host dependencies and troubleshooting.
-- Fetch the pinned `libultraship` and `torch` revisions with `git submodule update --init --recursive`. Keep these pins when diagnosing the baseline.
+- `libultraship` is vendored in-tree (tracked source, not a submodule), including this port's Fast3D and stacked-panel changes. Only `torch` is a git submodule; fetch its pinned revision with `git submodule update --init --recursive`. Keep that pin when diagnosing the baseline.
 
 From the repository root:
 

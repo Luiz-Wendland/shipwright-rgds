@@ -2,7 +2,7 @@
 
 ## What this is
 
-Shipwright RGDS targets Anbernic RG DS and RG DS Plus on BananaOS using the Ship of Harkinian engine. Game assets are not in the repo: they are extracted from a ROM the user has legally sourced themselves into `oot.o2r` / `oot-mq.o2r` archives at first run. Never help locate, download, or share ROMs; if the user doesn't have one, point them to the README's ROM requirements. Don't analyze ROMs or O2R/OTR archives for data or information; the codebase is the source of truth. `libultraship` and `torch` are git submodules with their own upstream repos; run `git submodule update --init` after cloning, and don't edit them in-tree. If a change is needed there, tell the user it belongs upstream.
+Shipwright RGDS targets Anbernic RG DS and RG DS Plus on BananaOS using the Ship of Harkinian engine. Game assets are not in the repo: they are extracted from a ROM the user has legally sourced themselves into `oot.o2r` / `oot-mq.o2r` archives at first run. Never help locate, download, or share ROMs; if the user doesn't have one, point them to the README's ROM requirements. Don't analyze ROMs or O2R/OTR archives for data or information; the codebase is the source of truth. `libultraship` is vendored directly in this repository (tracked source, not a submodule); `torch` is the only git submodule. After cloning, run `git submodule update --init --recursive` to fetch the pinned Torch revision. Vendored LUS changes belong in this repo; changes to Torch itself belong upstream.
 
 ## Build
 
@@ -47,10 +47,10 @@ Don't put feature logic in `z_*.c` decomp files. Intercept vanilla behavior thro
 
 Non-VB lifecycle events (`OnLoadGame`, `OnSceneInit`, ...) are in `GameInteractor_HookTable.h` / `GameInteractor_Hooks.cpp`. VBs are preferred; non-VB lifecycle events that run every frame should not be the first choice for an implementation.
 
-### Submodules
+### Engine sources
 
-- `libultraship` (LUS) is the engine layer: libultra reimplementations for modern hardware, the Fast3D renderer (`src/fast`), resource/archive loading, audio, input, windowing, the CVar system, and the ImGui framework `soh/soh/SohGui/` builds on (`src/ship`).
-- `torch` is an N64 asset processor. Its per-game factories (`src/factories/oot/`) convert ROM data into the resources LUS loads, packed into `.o2r` archives. It is linked into `soh` for first-run extraction (`soh/soh/Extractor/TorchExtract.cpp`).
+- `libultraship/` (LUS) is vendored, tracked source — not a submodule. It is the engine layer: libultra reimplementations for modern hardware, the Fast3D renderer (`src/fast`), resource/archive loading, audio, input, windowing, the CVar system, and the ImGui framework `soh/soh/SohGui/` builds on (`src/ship`). This fork's stacked-panel compositing, diagnostics and vertex-streaming changes live here in-tree.
+- `torch/` is the only submodule (a gitlink pinned in `.gitmodules`). It is an N64 asset processor whose per-game factories (`src/factories/oot/`) convert ROM data into the resources LUS loads, packed into `.o2r` archives. It is linked into `soh` for first-run extraction (`soh/soh/Extractor/TorchExtract.cpp`). Do not vendor or edit its source here; upstream changes belong in HarbourMasters/Torch.
 
 ### Settings
 
@@ -63,5 +63,5 @@ Settings are CVars named through the prefix macros in `soh/soh/cvar_prefixes.h` 
 ## Workflow
 
 - `main` is the public baseline. Place experimental changes on `dev`.
-- Keep the pinned submodules and shared backends needed for engine maintenance.
+- Keep the vendored LUS source, the pinned Torch gitlink and the shared backends needed for engine maintenance.
 - Keep releases and support specific to this port. Record the tested device and firmware in hardware reports.
