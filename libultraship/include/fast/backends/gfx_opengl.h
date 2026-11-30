@@ -146,15 +146,24 @@ class GfxRenderingAPIOGL final : public GfxRenderingAPI {
     size_t mStreamCapacity = 0;
     size_t mStreamOffset = 0;
     size_t mRunBytes = 0;
+    // A wrap is only safe before the first write of a Run: writes already
+    // issued in this Run have no fence yet and must not be overwritten.
+    bool mRunWroteStream = false;
     size_t mLastRunBytes = 0;
     size_t mPeakRunBytes = 0;
     size_t mDesiredCapacity = 0;
     size_t mFencedOffset = 0;
+    // Set when a fence could not be created or returned GL_WAIT_FAILED: region
+    // ownership is unknown, so wrapping/unsynchronized maps are forbidden until
+    // the current buffer is retired.
+    bool mStreamFenceUnknown = false;
     std::vector<StreamFenceMark> mStreamFenceMarks;
     std::vector<RetiredStreamBuffer> mRetiredBuffers;
     void PrepareStreamBuffer(size_t bytes, size_t vertexStride);
     void RetireStreamBuffer();
     void PollStreamFences();
+    void PruneStreamFenceMarks();
+    void DeleteRetiredBuffer(RetiredStreamBuffer& retired);
 
     // Opt-in async GPU timing. Tokens are the EXT_disjoint_timer_query values;
     // core GLES3 query entry points are used, with no glFinish/glReadPixels.

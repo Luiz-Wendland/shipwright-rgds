@@ -51,8 +51,8 @@ static constexpr GLbitfield kBananaDynamicStorageBitExt = 0x0100;
 
 // Ring regions are aligned to the active shader's vertex stride (a whole
 // number of vertices), so glDrawArrays' `first` argument is the only thing
-// that changes per draw: attribute pointers/stride stay exactly as configured
-// in LoadShader. No glVertexAttribPointer call is added to the draw path.
+// that changes per draw. Attribute pointers are refreshed only when the
+// effective VBO changes, never per draw.
 static constexpr size_t kBananaInitialStreamCapacity = 64 * 1024;
 static constexpr size_t kBananaMaxRetiredBuffers = 8;
 
@@ -62,13 +62,19 @@ static size_t BananaAlignUp(size_t value, size_t alignment) {
     return remainder == 0 ? value : value + (alignment - remainder);
 }
 
-static bool BananaFenceSignaled(GLsync sync) {
+enum class BananaFenceState : uint8_t { Signaled, Pending, Unknown };
+
+static BananaFenceState BananaFenceQuery(GLsync sync) {
     const GLenum status = glClientWaitSync(sync, 0, 0);
-    const bool signaled = status == GL_ALREADY_SIGNALED || status == GL_CONDITION_SATISFIED ||
-                          status == GL_WAIT_FAILED;
+    const bool signaled = status == GL_ALREADY_SIGNALED || status == GL_CONDITION_SATISFIED;
     if (BananaFast3dDiag::Enabled()) BananaFast3dDiag::RecordFencePoll(signaled);
-    return signaled;
+    if (signaled) return BananaFenceState::Signaled;
+    // GL_WAIT_FAILED means the sync is invalid or the driver could not answer.
+    // It is never proof that GPU reads of the region have finished.
+    if (status == GL_WAIT_FAILED) return BananaFenceState::Unknown;
+    return BananaFenceState::Pending;
 }
+
 #endif
 
 int GfxRenderingAPIOGL::GetMaxTextureSize() {
@@ -751,24 +757,42 @@ void GfxRenderingAPIOGL::SetUseAlpha(bool use_alpha) {
 }
 
 #ifdef USE_OPENGLES
+void GfxRenderingAPIOGL::DeleteRetiredBuffer(RetiredStreamBuffer& retired) {
+    if (retired.sync != nullptr) {
+        glDeleteSync(retired.sync);
+        retired.sync = nullptr;
+    }
+    if (retired.buffer != 0) {
+        // Safe even if a submitted draw still references the buffer: GL keeps
+        // the storage alive until the GPU is finished with it.
+        glDeleteBuffers(1, &retired.buffer);
+        retired.buffer = 0;
+        if (Diag::Enabled()) Diag::RecordStreamDelete();
+    }
+}
+
+void GfxRenderingAPIOGL::PruneStreamFenceMarks() {
+    for (size_t i = mStreamFenceMarks.size(); i-- > 0;) {
+        StreamFenceMark& mark = mStreamFenceMarks[i];
+        const BananaFenceState state =
+            mark.sync != nullptr ? BananaFenceQuery(mark.sync) : BananaFenceState::Unknown;
+        if (state == BananaFenceState::Pending) continue;
+        // Unknown ownership: drop the invalid sync, but keep the conservative
+        // flag so the buffer is retired instead of wrapped or mapped unsync.
+        if (state == BananaFenceState::Unknown) mStreamFenceUnknown = true;
+        if (mark.sync != nullptr) glDeleteSync(mark.sync);
+        mStreamFenceMarks.erase(mStreamFenceMarks.begin() + static_cast<ptrdiff_t>(i));
+    }
+}
+
 void GfxRenderingAPIOGL::PollStreamFences() {
     for (size_t i = mRetiredBuffers.size(); i-- > 0;) {
         RetiredStreamBuffer& retired = mRetiredBuffers[i];
-        if (retired.sync != nullptr && !BananaFenceSignaled(retired.sync)) continue;
-        if (retired.sync != nullptr) {
-            glDeleteSync(retired.sync);
-            retired.sync = nullptr;
-        }
-        glDeleteBuffers(1, &retired.buffer);
-        if (Diag::Enabled()) Diag::RecordStreamDelete();
+        if (retired.sync != nullptr && BananaFenceQuery(retired.sync) == BananaFenceState::Pending) continue;
+        DeleteRetiredBuffer(retired);
         mRetiredBuffers.erase(mRetiredBuffers.begin() + static_cast<ptrdiff_t>(i));
     }
-    for (size_t i = mStreamFenceMarks.size(); i-- > 0;) {
-        StreamFenceMark& mark = mStreamFenceMarks[i];
-        if (!BananaFenceSignaled(mark.sync)) continue;
-        glDeleteSync(mark.sync);
-        mStreamFenceMarks.erase(mStreamFenceMarks.begin() + static_cast<ptrdiff_t>(i));
-    }
+    PruneStreamFenceMarks();
 }
 
 void GfxRenderingAPIOGL::RetireStreamBuffer() {
@@ -791,6 +815,12 @@ void GfxRenderingAPIOGL::RetireStreamBuffer() {
     PollStreamFences();
     mRetiredBuffers.push_back({ mOpenglVbo, sync, mStreamCapacity });
     if (Diag::Enabled()) Diag::RecordStreamRetire();
+    // Hard cap: GL deletion is deferred until the GPU is done, so the oldest
+    // entries can be released even when their fence has not signaled yet.
+    while (mRetiredBuffers.size() > kBananaMaxRetiredBuffers) {
+        DeleteRetiredBuffer(mRetiredBuffers.front());
+        mRetiredBuffers.erase(mRetiredBuffers.begin());
+    }
     mOpenglVbo = 0;
     mBoundStreamBuffer = 0;
     mStreamCapacity = 0;
@@ -798,28 +828,46 @@ void GfxRenderingAPIOGL::RetireStreamBuffer() {
 }
 
 void GfxRenderingAPIOGL::PrepareStreamBuffer(size_t bytes, size_t vertexStride) {
-    const size_t region = BananaAlignUp(bytes, vertexStride);
-    const size_t needed = region == 0 ? vertexStride : region;
+    // This is the stride glVertexAttribPointer uses for the current shader, so
+    // the region base must be a multiple of it for firstVertex to be exact.
+    const size_t stride = vertexStride == 0 ? 16 : vertexStride;
+    const size_t region = BananaAlignUp(bytes, stride);
+    const size_t needed = region == 0 ? stride : region;
+
+    if (mOpenglVbo != 0) {
+        // A different shader may use a different stride mid-buffer. Skip any
+        // padding needed to put the next region on a whole-vertex boundary.
+        const size_t alignedOffset = BananaAlignUp(mStreamOffset, stride);
+        if (alignedOffset <= mStreamCapacity) mStreamOffset = alignedOffset;
+    }
     if (mOpenglVbo != 0 && mStreamCapacity >= needed && mStreamOffset + needed <= mStreamCapacity) return;
 
-    // Try to wrap inside the same buffer. Wrapping is allowed only when no
-    // pending fence covers the beginning of the buffer, i.e. the region about
-    // to be reused is provably no longer read by the GPU.
-    if (mOpenglVbo != 0 && mStreamCapacity >= needed && mStreamOffset + needed > mStreamCapacity) {
-        bool safe = true;
-        for (size_t i = mStreamFenceMarks.size(); i-- > 0;) {
-            if (BananaFenceSignaled(mStreamFenceMarks[i].sync)) {
-                glDeleteSync(mStreamFenceMarks[i].sync);
-                mStreamFenceMarks.erase(mStreamFenceMarks.begin() + static_cast<ptrdiff_t>(i));
+    // Try to wrap inside the same buffer. Only the first draw of a Run may
+    // wrap: writes already issued in this Run have no fence yet, and all older
+    // fences must be resolved before the head can be reused. Mid-Run wraps
+    // retire the buffer instead of risking an in-flight overwrite.
+    if (mOpenglVbo != 0 && mStreamCapacity >= needed && mStreamOffset + needed > mStreamCapacity &&
+        !mRunWroteStream && !mStreamFenceUnknown) {
+        PruneStreamFenceMarks();
+        if (mStreamFenceMarks.empty()) {
+            // Fence the tail before rewinding. The mark's non-zero endOffset
+            // then blocks unsynchronized maps of the reused head.
+            if (mStreamOffset > mFencedOffset) {
+                GLsync sync = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+                if (sync != nullptr) {
+                    mStreamFenceMarks.push_back({ sync, mStreamOffset });
+                    mFencedOffset = mStreamOffset;
+                    if (Diag::Enabled()) Diag::RecordFenceCreate();
+                } else {
+                    mStreamFenceUnknown = true;
+                }
             }
-        }
-        for (const StreamFenceMark& mark : mStreamFenceMarks) {
-            if (mark.endOffset > 0) { safe = false; break; }
-        }
-        if (safe) {
-            mStreamOffset = 0;
-            if (Diag::Enabled()) Diag::RecordStreamWrap();
-            return;
+            if (!mStreamFenceUnknown) {
+                mStreamOffset = 0;
+                mFencedOffset = 0;
+                if (Diag::Enabled()) Diag::RecordStreamWrap();
+                return;
+            }
         }
     }
 
@@ -827,13 +875,16 @@ void GfxRenderingAPIOGL::PrepareStreamBuffer(size_t bytes, size_t vertexStride) 
     // the measured bytes-per-Run peak (2x, so one Run in flight plus headroom).
     size_t target = std::max(mDesiredCapacity, std::max(needed, mStreamCapacity));
     if (target < kBananaInitialStreamCapacity) target = kBananaInitialStreamCapacity;
-    target = BananaAlignUp(target, vertexStride);
+    target = BananaAlignUp(target, stride);
     if (mOpenglVbo != 0) RetireStreamBuffer();
 
     GLuint buffer = 0;
     glGenBuffers(1, &buffer);
     glBindBuffer(GL_ARRAY_BUFFER, buffer);
     mBoundStreamBuffer = buffer;
+    // A new VBO changes what the VAO's attribute pointers refer to. Refresh
+    // them once here instead of adding glVertexAttribPointer to the draw path.
+    if (mCurrentShaderProgram != nullptr) VertexArraySetAttribs(mCurrentShaderProgram);
 
     const bool persistent = mVboMode == VboStreamMode::Persistent && mSupportsBufferStorage &&
                             mBufferStorageExt != nullptr;
@@ -856,6 +907,7 @@ void GfxRenderingAPIOGL::PrepareStreamBuffer(size_t bytes, size_t vertexStride) 
             glGenBuffers(1, &buffer);
             glBindBuffer(GL_ARRAY_BUFFER, buffer);
             mBoundStreamBuffer = buffer;
+            if (mCurrentShaderProgram != nullptr) VertexArraySetAttribs(mCurrentShaderProgram);
         }
         glBufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(target), nullptr, GL_STREAM_DRAW);
     }
@@ -863,6 +915,7 @@ void GfxRenderingAPIOGL::PrepareStreamBuffer(size_t bytes, size_t vertexStride) 
     mStreamCapacity = target;
     mStreamOffset = 0;
     mFencedOffset = 0;
+    mStreamFenceUnknown = false;
 }
 #endif
 
@@ -947,6 +1000,8 @@ void GfxRenderingAPIOGL::DrawTriangles(float buf_vbo[], size_t buf_vbo_len, size
         if (mBoundStreamBuffer != mOpenglVbo) {
             glBindBuffer(GL_ARRAY_BUFFER, mOpenglVbo);
             mBoundStreamBuffer = mOpenglVbo;
+            // Attribute pointers captured the old VBO; refresh them once.
+            if (mCurrentShaderProgram != nullptr) VertexArraySetAttribs(mCurrentShaderProgram);
         }
         const size_t region = BananaAlignUp(bytes, stride);
         const size_t streamOffset = mStreamOffset;
@@ -967,8 +1022,10 @@ void GfxRenderingAPIOGL::DrawTriangles(float buf_vbo[], size_t buf_vbo_len, size
             // Transient ring paths: map only this draw's range, copy, unmap
             // BEFORE glDrawArrays. GL_MAP_UNSYNCHRONIZED_BIT is used only when
             // no pending fence covers the region (ownership demonstrable).
-            bool owned = true;
+            bool owned = !mStreamFenceUnknown;
             for (const StreamFenceMark& mark : mStreamFenceMarks) {
+                // A mark covers every write up to endOffset in this buffer,
+                // including a tail fence created by a wrap earlier in this Run.
                 if (mark.endOffset > streamOffset) { owned = false; break; }
             }
             GLbitfield access = GL_MAP_WRITE_BIT | GL_MAP_INVALIDATE_RANGE_BIT;
@@ -1010,6 +1067,7 @@ void GfxRenderingAPIOGL::DrawTriangles(float buf_vbo[], size_t buf_vbo_len, size
         if (uploaded) {
             mStreamOffset = streamOffset + region;
             mRunBytes += region;
+            mRunWroteStream = true;
             if (diag) Diag::RecordStreamDraw(bytes, streamMapped);
         } else if (diag) {
             Diag::RecordStreamFallback();
@@ -1265,6 +1323,7 @@ void GfxRenderingAPIOGL::StartFrame() {
             if (BananaFast3dDiag::Enabled()) BananaFast3dDiag::RecordPeakRunBytes(mPeakRunBytes);
         }
         mRunBytes = 0;
+        mRunWroteStream = false;
         mDesiredCapacity = BananaAlignUp(std::max(kBananaInitialStreamCapacity, mPeakRunBytes * 2), 16);
 
         PollStreamFences();
@@ -1276,6 +1335,10 @@ void GfxRenderingAPIOGL::StartFrame() {
                 mStreamFenceMarks.push_back({ sync, mStreamOffset });
                 mFencedOffset = mStreamOffset;
                 if (BananaFast3dDiag::Enabled()) BananaFast3dDiag::RecordFenceCreate();
+            } else {
+                // No fence means run ownership is unknown: forbid wrapping and
+                // unsynchronized maps until this buffer is retired.
+                mStreamFenceUnknown = true;
             }
         }
     }
