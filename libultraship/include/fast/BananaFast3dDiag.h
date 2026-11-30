@@ -132,8 +132,13 @@ struct State {
     uint64_t streamRetires = 0;
     uint64_t streamDeletes = 0;
     uint64_t fenceCreates = 0;
+    uint64_t fenceFails = 0;
+    uint64_t fenceUnknown = 0;
     uint64_t fencePolls = 0;
     uint64_t fenceSignaled = 0;
+    uint64_t wrapBlocked = 0;
+    uint64_t attribRebinds = 0;
+    uint64_t strideRealigns = 0;
     uint64_t peakRunBytes = 0;
 
     // F3DVtx transform instrumentation (opt-in, sampled clock only).
@@ -206,6 +211,28 @@ inline void RecordFencePoll(bool signaled) {
     State& s = Store();
     ++s.fencePolls;
     if (signaled) ++s.fenceSignaled;
+}
+
+inline void RecordFenceFail() {
+    ++Store().fenceFails;
+}
+
+inline void RecordFenceUnknown() {
+    ++Store().fenceUnknown;
+}
+
+// A wrap was requested but refused because the buffer still had writes in
+// flight (or fence ownership was unknown); the buffer was retired instead.
+inline void RecordWrapBlocked() {
+    ++Store().wrapBlocked;
+}
+
+inline void RecordAttribRebind() {
+    ++Store().attribRebinds;
+}
+
+inline void RecordStrideRealign() {
+    ++Store().strideRealigns;
 }
 
 inline void RecordPeakRunBytes(uint64_t bytes) {
@@ -406,8 +433,13 @@ inline State Consume() {
     live.streamRetires = 0;
     live.streamDeletes = 0;
     live.fenceCreates = 0;
+    live.fenceFails = 0;
+    live.fenceUnknown = 0;
     live.fencePolls = 0;
     live.fenceSignaled = 0;
+    live.wrapBlocked = 0;
+    live.attribRebinds = 0;
+    live.strideRealigns = 0;
     live.peakRunBytes = 0;
     live.vtxSpCalls = 0;
     live.vtxTransformSamples = 0;
@@ -522,11 +554,13 @@ inline void ReportIfDue() {
                 intervalMs, subframes, s.lastTickCount, hashes, identical ? 1 : 0, s.subframeOverflow);
 
     SPDLOG_INFO("Banana VBO stream ({:.0f}ms window): {} draws, {:.1f} KiB, {} maps, {} subData, {} fallbacks, "
-                "{} wraps, {} retires/{} deletes, {} fences, {} polls ({} signaled), peak {:.1f} KiB/run "
+                "{} wraps/{} blocked, {} retires/{} deletes, {} fences/{} failed/{} unknown, {} polls "
+                "({} signaled), {} attrib rebinds/{} stride realigns, peak {:.1f} KiB/run "
                 "(nonblocking fence polls, no glFinish)",
                 intervalMs, s.streamDraws, static_cast<double>(s.streamBytes) / 1024.0, s.streamMaps,
-                s.streamSubDataCalls, s.streamFallbacks, s.streamWraps, s.streamRetires, s.streamDeletes,
-                s.fenceCreates, s.fencePolls, s.fenceSignaled, static_cast<double>(s.peakRunBytes) / 1024.0);
+                s.streamSubDataCalls, s.streamFallbacks, s.streamWraps, s.wrapBlocked, s.streamRetires,
+                s.streamDeletes, s.fenceCreates, s.fenceFails, s.fenceUnknown, s.fencePolls, s.fenceSignaled,
+                s.attribRebinds, s.strideRealigns, static_cast<double>(s.peakRunBytes) / 1024.0);
 
     uint64_t vtxLoaded = 0, vtxDrawn = 0, vtxRawBytes = 0, vtxFinalBytes = 0;
     char states[512];

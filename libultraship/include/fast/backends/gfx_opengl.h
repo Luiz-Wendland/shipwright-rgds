@@ -160,6 +160,7 @@ class GfxRenderingAPIOGL final : public GfxRenderingAPI {
     std::vector<StreamFenceMark> mStreamFenceMarks;
     std::vector<RetiredStreamBuffer> mRetiredBuffers;
     void PrepareStreamBuffer(size_t bytes, size_t vertexStride);
+    void FenceStreamWrites();
     void RetireStreamBuffer();
     void PollStreamFences();
     void PruneStreamFenceMarks();
