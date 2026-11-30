@@ -1,5 +1,17 @@
 # Credits
 
+## BananaOS RG DS / RG DS Plus fork
+
+This fork builds on the upstream Shipwright credits below and on
+[Kenix3/libultraship](https://github.com/Kenix3/libultraship) (MIT; see
+`libultraship/LICENSE` and `THIRD_PARTY_NOTICES.md`). The RG DS dual-screen
+panel compositing, AArch64 build scripts, runtime telemetry and GLES vertex
+streaming / F3DVtx diagnostics in this fork were added for the BananaOS port.
+
+Upstream asset authors are credited in the root `CREDITS.md`; the asset license
+is in `ASSETS-LICENSE.md`. Neither original game assets nor firmware libraries
+are redistributed by this fork.
+
 ## The Harbour Masters Are...
 
     Kenix | Lead Developer/Public Relations - Resource Management Programmer, Audio System Programmer, and General Programmer

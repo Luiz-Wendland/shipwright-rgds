@@ -739,6 +739,10 @@ void SohMenu::AddMenuEnhancements() {
 
     path.column = SECTION_COLUMN_2;
     AddWidget(path, "UI", WIDGET_SEPARATOR_TEXT);
+    AddWidget(path, "Dual-Screen HUD", WIDGET_CVAR_CHECKBOX)
+        .CVar(CVAR_ENHANCEMENT("DualScreenHUD"))
+        .Options(CheckboxOptions().DefaultValue(true).Tooltip(
+            "Moves the gameplay HUD to the bottom display. Does nothing when dual-screen is disabled."));
     AddWidget(path, "Minimal UI", WIDGET_CVAR_CHECKBOX)
         .CVar(CVAR_ENHANCEMENT("MinimalUI"))
         .Options(CheckboxOptions().Tooltip("Hides most of the UI when not needed.\n"

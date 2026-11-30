@@ -1,6 +1,7 @@
 #include "SohMenu.h"
 #include "soh/Notification/Notification.h"
 #include "soh/Enhancements/enhancementTypes.h"
+#include "soh/Enhancements/DualScreenHUD/DualScreenHUD.h"
 #include "SohModals.h"
 #include "soh/OTRGlobals.h"
 #include <soh/GameVersions.h>
@@ -12,6 +13,9 @@
 extern "C" {
 #include "include/z64audio.h"
 #include "variables.h"
+
+uint32_t OTRGetGameRenderWidth(void);
+uint32_t OTRGetGameRenderHeight(void);
 }
 
 namespace SohGui {
@@ -49,6 +53,16 @@ static const std::map<int32_t, const char*> textureFilteringMap = {
     { Fast::FILTER_LINEAR, "Linear" },
     { Fast::FILTER_NONE, "None" },
 };
+
+static const std::map<int32_t, const char*> bananaResolutions = {
+    { 0, "Current custom resolution" }, { 240, "320 x 240" }, { 384, "512 x 384" }, { 480, "640 x 480" },
+};
+
+static const std::map<int32_t, const char*> bananaFrameRates = {
+    { 20, "Original (20 FPS)" }, { 30, "30 FPS" }, { 40, "40 FPS" }, { 60, "60 FPS" },
+};
+
+static int32_t bananaResolution = 0;
 
 static const std::map<int32_t, const char*> notificationPosition = {
     { 0, "Top Left" }, { 1, "Top Right" }, { 2, "Bottom Left" }, { 3, "Bottom Right" }, { 4, "Hidden" },
@@ -325,112 +339,154 @@ void SohMenu::AddMenuSettings() {
         });
     AddWidget(path, "Audio API (Needs reload)", WIDGET_AUDIO_BACKEND).RaceDisable(false);
 
-    // Graphics Settings
-    static int32_t maxFps = 360;
-    const char* tooltip =
-        "Uses Matrix Interpolation to create extra frames, resulting in smoother graphics. This is "
-        "purely visual and does not impact game logic, execution of glitches, etc.\n\nA higher target "
-        "FPS than your monitor's refresh rate will waste resources, and might give a worse result.";
     path.sidebarName = "Graphics";
-    AddSidebarEntry("Settings", "Graphics", 3);
-    AddWidget(path, "Graphics Options", WIDGET_SEPARATOR_TEXT);
-    AddWidget(path, "Toggle Fullscreen", WIDGET_BUTTON)
-        .RaceDisable(false)
-        .Callback([](WidgetInfo& info) { Ship::Context::GetRawInstance()->GetWindow()->ToggleFullscreen(); })
-        .Options(ButtonOptions().Tooltip("Toggles Fullscreen On/Off."));
-    AddWidget(path, "Internal Resolution", WIDGET_CVAR_SLIDER_FLOAT)
-        .CVar(CVAR_INTERNAL_RESOLUTION)
-        .RaceDisable(false)
-        .Callback([](WidgetInfo& info) {
-            Ship::Context::GetRawInstance()->GetWindow()->SetResolutionMultiplier(
-                CVarGetFloat(CVAR_INTERNAL_RESOLUTION, 1));
-        })
-        .PreFunc([](WidgetInfo& info) {
-            if (mSohMenu->disabledMap.at(DISABLE_FOR_ADVANCED_RESOLUTION_ON).active &&
-                mSohMenu->disabledMap.at(DISABLE_FOR_VERTICAL_RES_TOGGLE_ON).active) {
-                info.activeDisables.push_back(DISABLE_FOR_ADVANCED_RESOLUTION_ON);
-                info.activeDisables.push_back(DISABLE_FOR_VERTICAL_RES_TOGGLE_ON);
-            } else if (mSohMenu->disabledMap.at(DISABLE_FOR_LOW_RES_MODE_ON).active) {
-                info.activeDisables.push_back(DISABLE_FOR_LOW_RES_MODE_ON);
-            }
-        })
-        .Options(
-            FloatSliderOptions()
-                .Tooltip("Multiplies your output resolution by the value inputted, as a more intensive but effective "
-                         "form of anti-aliasing.")
-                .ShowButtons(false)
-                .IsPercentage()
-                .Min(0.5f)
-                .Max(2.0f));
-#ifndef __WIIU__
-    AddWidget(path, "Anti-aliasing (MSAA)", WIDGET_CVAR_SLIDER_INT)
-        .CVar(CVAR_MSAA_VALUE)
-        .RaceDisable(false)
-        .Callback([](WidgetInfo& info) {
-            Ship::Context::GetRawInstance()->GetWindow()->SetMsaaLevel(CVarGetInteger(CVAR_MSAA_VALUE, 1));
-        })
-        .Options(
-            IntSliderOptions()
-                .Tooltip("Activates MSAA (multi-sample anti-aliasing) from 2x up to 8x, to smooth the edges of "
-                         "rendered geometry.\n"
-                         "Higher sample count will result in smoother edges on models, but may reduce performance.")
-                .Min(1)
-                .Max(8)
-                .DefaultValue(1));
-#endif
-    auto fps = CVarGetInteger(CVAR_SETTING("InterpolationFPS"), 20);
-    const char* fpsFormat = fps == 20 ? "Original (%d)" : "%d";
-    AddWidget(path, "Current FPS", WIDGET_CVAR_SLIDER_INT)
-        .CVar(CVAR_SETTING("InterpolationFPS"))
-        .RaceDisable(false)
-        .Callback([](WidgetInfo& info) {
-            auto options = std::static_pointer_cast<IntSliderOptions>(info.options);
-            int32_t defaultValue = options->defaultValue;
-            if (CVarGetInteger(info.cVar, defaultValue) == defaultValue) {
-                options->format = "Original (%d)";
-            } else {
-                options->format = "%d";
-            }
-        })
-        .PreFunc([](WidgetInfo& info) {
-            if (mSohMenu->disabledMap.at(DISABLE_FOR_MATCH_REFRESH_RATE_ON).active)
-                info.activeDisables.push_back(DISABLE_FOR_MATCH_REFRESH_RATE_ON);
-        })
-        .Options(IntSliderOptions().Tooltip(tooltip).Min(20).Max(maxFps).DefaultValue(20).Format(fpsFormat));
-    AddWidget(path, "Match Refresh Rate", WIDGET_CVAR_CHECKBOX)
-        .CVar(CVAR_SETTING("MatchRefreshRate"))
-        .RaceDisable(false)
-        .Options(CheckboxOptions().Tooltip("Matches interpolation value to the refresh rate of your display."));
-    AddWidget(path, "Renderer API (Needs reload)", WIDGET_VIDEO_BACKEND).RaceDisable(false);
-    AddWidget(path, "Enable Vsync", WIDGET_CVAR_CHECKBOX)
-        .CVar(CVAR_VSYNC_ENABLED)
-        .RaceDisable(false)
-        .PreFunc([](WidgetInfo& info) { info.isHidden = mSohMenu->disabledMap.at(DISABLE_FOR_NO_VSYNC).active; })
-        .Options(CheckboxOptions()
-                     .Tooltip("Removes tearing, but clamps your max FPS to your display's refresh rate.")
-                     .DefaultValue(true));
-    AddWidget(path, "Windowed Fullscreen", WIDGET_CVAR_CHECKBOX)
-        .CVar(CVAR_SDL_WINDOWED_FULLSCREEN)
-        .RaceDisable(false)
-        .PreFunc([](WidgetInfo& info) {
-            info.isHidden = mSohMenu->disabledMap.at(DISABLE_FOR_NO_WINDOWED_FULLSCREEN).active;
-        })
-        .Options(CheckboxOptions().Tooltip("Enables Windowed Fullscreen Mode."));
-    AddWidget(path, "Allow multi-windows", WIDGET_CVAR_CHECKBOX)
-        .CVar(CVAR_ENABLE_MULTI_VIEWPORTS)
-        .RaceDisable(false)
-        .PreFunc(
-            [](WidgetInfo& info) { info.isHidden = mSohMenu->disabledMap.at(DISABLE_FOR_NO_MULTI_VIEWPORT).active; })
-        .Options(CheckboxOptions()
-                     .Tooltip("Allows multiple windows to be opened at once. Requires a reload to take effect.")
-                     .DefaultValue(true));
-    AddWidget(path, "Texture Filter (Needs reload)", WIDGET_CVAR_COMBOBOX)
-        .CVar(CVAR_TEXTURE_FILTER)
-        .RaceDisable(false)
-        .Options(ComboboxOptions().Tooltip("Sets the applied Texture Filtering.").ComboMap(textureFilteringMap));
+    if (DualScreenHUD_HasStackedPanels()) {
+        AddSidebarEntry("Settings", "Graphics", 1);
+        AddWidget(path, "Internal Resolution", WIDGET_COMBOBOX)
+            .ValuePointer(&bananaResolution)
+            .RaceDisable(false)
+            .PreFunc([](WidgetInfo&) {
+                const int32_t height = OTRGetGameRenderHeight();
+                const uint32_t width = OTRGetGameRenderWidth();
+                bananaResolution = 3 * width == 4 * height && bananaResolutions.contains(height) ? height : 0;
+            })
+            .Options(ComboboxOptions().ComboMap(bananaResolutions))
+            .Callback([](WidgetInfo&) {
+                if (bananaResolution == 0) {
+                    return;
+                }
+                CVarSetInteger(CVAR_LOW_RES_MODE, 0);
+                CVarSetInteger(CVAR_PREFIX_ADVANCED_RESOLUTION ".Enabled", 1);
+                CVarSetInteger(CVAR_PREFIX_ADVANCED_RESOLUTION ".VerticalResolutionToggle", 1);
+                CVarSetInteger(CVAR_PREFIX_ADVANCED_RESOLUTION ".VerticalPixelCount", bananaResolution);
+                CVarSetFloat(CVAR_PREFIX_ADVANCED_RESOLUTION ".AspectRatioX", 4.0f);
+                CVarSetFloat(CVAR_PREFIX_ADVANCED_RESOLUTION ".AspectRatioY", 3.0f);
+                CVarSetInteger(CVAR_PREFIX_ADVANCED_RESOLUTION ".PixelPerfectMode", 0);
+                CVarSetInteger(CVAR_PREFIX_ADVANCED_RESOLUTION ".IgnoreAspectCorrection", 0);
+                Ship::Context::GetRawInstance()->GetWindow()->GetGui()->SaveConsoleVariablesNextFrame();
+            });
+        AddWidget(path, "Frame Rate", WIDGET_CVAR_COMBOBOX)
+            .CVar(CVAR_SETTING("InterpolationFPS"))
+            .RaceDisable(false)
+            .Options(ComboboxOptions().DefaultIndex(30).ComboMap(bananaFrameRates));
+        AddWidget(path, "Adaptive Interpolation", WIDGET_CVAR_CHECKBOX)
+            .CVar(CVAR_SETTING("AdaptiveInterpolation"))
+            .RaceDisable(false)
+            .Options(CheckboxOptions().DefaultValue(true).Tooltip(
+                "At 60 FPS, skip extra frames when needed to keep the game and sound at their original speed."));
+        AddWidget(path, "Texture Filter (Needs reload)", WIDGET_CVAR_COMBOBOX)
+            .CVar(CVAR_TEXTURE_FILTER)
+            .RaceDisable(false)
+            .Options(ComboboxOptions().ComboMap(textureFilteringMap));
+    } else {
+        // Graphics Settings
+        static int32_t maxFps = 360;
+        const char* tooltip =
+            "Uses Matrix Interpolation to create extra frames, resulting in smoother graphics. This is "
+            "purely visual and does not impact game logic, execution of glitches, etc.\n\nA higher target "
+            "FPS than your monitor's refresh rate will waste resources, and might give a worse result.";
+        path.sidebarName = "Graphics";
+        AddSidebarEntry("Settings", "Graphics", 3);
+        AddWidget(path, "Graphics Options", WIDGET_SEPARATOR_TEXT);
+        AddWidget(path, "Toggle Fullscreen", WIDGET_BUTTON)
+            .RaceDisable(false)
+            .Callback([](WidgetInfo& info) { Ship::Context::GetRawInstance()->GetWindow()->ToggleFullscreen(); })
+            .Options(ButtonOptions().Tooltip("Toggles Fullscreen On/Off."));
+        AddWidget(path, "Internal Resolution", WIDGET_CVAR_SLIDER_FLOAT)
+            .CVar(CVAR_INTERNAL_RESOLUTION)
+            .RaceDisable(false)
+            .Callback([](WidgetInfo& info) {
+                Ship::Context::GetRawInstance()->GetWindow()->SetResolutionMultiplier(
+                    CVarGetFloat(CVAR_INTERNAL_RESOLUTION, 1));
+            })
+            .PreFunc([](WidgetInfo& info) {
+                if (mSohMenu->disabledMap.at(DISABLE_FOR_ADVANCED_RESOLUTION_ON).active &&
+                    mSohMenu->disabledMap.at(DISABLE_FOR_VERTICAL_RES_TOGGLE_ON).active) {
+                    info.activeDisables.push_back(DISABLE_FOR_ADVANCED_RESOLUTION_ON);
+                    info.activeDisables.push_back(DISABLE_FOR_VERTICAL_RES_TOGGLE_ON);
+                } else if (mSohMenu->disabledMap.at(DISABLE_FOR_LOW_RES_MODE_ON).active) {
+                    info.activeDisables.push_back(DISABLE_FOR_LOW_RES_MODE_ON);
+                }
+            })
+            .Options(
+                FloatSliderOptions()
+                    .Tooltip("Multiplies your output resolution by the value inputted, as a more intensive but effective "
+                             "form of anti-aliasing.")
+                    .ShowButtons(false)
+                    .IsPercentage()
+                    .Min(0.5f)
+                    .Max(2.0f));
+    #ifndef __WIIU__
+        AddWidget(path, "Anti-aliasing (MSAA)", WIDGET_CVAR_SLIDER_INT)
+            .CVar(CVAR_MSAA_VALUE)
+            .RaceDisable(false)
+            .Callback([](WidgetInfo& info) {
+                Ship::Context::GetRawInstance()->GetWindow()->SetMsaaLevel(CVarGetInteger(CVAR_MSAA_VALUE, 1));
+            })
+            .Options(
+                IntSliderOptions()
+                    .Tooltip("Activates MSAA (multi-sample anti-aliasing) from 2x up to 8x, to smooth the edges of "
+                             "rendered geometry.\n"
+                             "Higher sample count will result in smoother edges on models, but may reduce performance.")
+                    .Min(1)
+                    .Max(8)
+                    .DefaultValue(1));
+    #endif
+        auto fps = CVarGetInteger(CVAR_SETTING("InterpolationFPS"), 20);
+        const char* fpsFormat = fps == 20 ? "Original (%d)" : "%d";
+        AddWidget(path, "Current FPS", WIDGET_CVAR_SLIDER_INT)
+            .CVar(CVAR_SETTING("InterpolationFPS"))
+            .RaceDisable(false)
+            .Callback([](WidgetInfo& info) {
+                auto options = std::static_pointer_cast<IntSliderOptions>(info.options);
+                int32_t defaultValue = options->defaultValue;
+                if (CVarGetInteger(info.cVar, defaultValue) == defaultValue) {
+                    options->format = "Original (%d)";
+                } else {
+                    options->format = "%d";
+                }
+            })
+            .PreFunc([](WidgetInfo& info) {
+                if (mSohMenu->disabledMap.at(DISABLE_FOR_MATCH_REFRESH_RATE_ON).active)
+                    info.activeDisables.push_back(DISABLE_FOR_MATCH_REFRESH_RATE_ON);
+            })
+            .Options(IntSliderOptions().Tooltip(tooltip).Min(20).Max(maxFps).DefaultValue(20).Format(fpsFormat));
+        AddWidget(path, "Match Refresh Rate", WIDGET_CVAR_CHECKBOX)
+            .CVar(CVAR_SETTING("MatchRefreshRate"))
+            .RaceDisable(false)
+            .Options(CheckboxOptions().Tooltip("Matches interpolation value to the refresh rate of your display."));
+        AddWidget(path, "Renderer API (Needs reload)", WIDGET_VIDEO_BACKEND).RaceDisable(false);
+        AddWidget(path, "Enable Vsync", WIDGET_CVAR_CHECKBOX)
+            .CVar(CVAR_VSYNC_ENABLED)
+            .RaceDisable(false)
+            .PreFunc([](WidgetInfo& info) { info.isHidden = mSohMenu->disabledMap.at(DISABLE_FOR_NO_VSYNC).active; })
+            .Options(CheckboxOptions()
+                         .Tooltip("Removes tearing, but clamps your max FPS to your display's refresh rate.")
+                         .DefaultValue(true));
+        AddWidget(path, "Windowed Fullscreen", WIDGET_CVAR_CHECKBOX)
+            .CVar(CVAR_SDL_WINDOWED_FULLSCREEN)
+            .RaceDisable(false)
+            .PreFunc([](WidgetInfo& info) {
+                info.isHidden = mSohMenu->disabledMap.at(DISABLE_FOR_NO_WINDOWED_FULLSCREEN).active;
+            })
+            .Options(CheckboxOptions().Tooltip("Enables Windowed Fullscreen Mode."));
+        AddWidget(path, "Allow multi-windows", WIDGET_CVAR_CHECKBOX)
+            .CVar(CVAR_ENABLE_MULTI_VIEWPORTS)
+            .RaceDisable(false)
+            .PreFunc(
+                [](WidgetInfo& info) { info.isHidden = mSohMenu->disabledMap.at(DISABLE_FOR_NO_MULTI_VIEWPORT).active; })
+            .Options(CheckboxOptions()
+                         .Tooltip("Allows multiple windows to be opened at once. Requires a reload to take effect.")
+                         .DefaultValue(true));
+        AddWidget(path, "Texture Filter (Needs reload)", WIDGET_CVAR_COMBOBOX)
+            .CVar(CVAR_TEXTURE_FILTER)
+            .RaceDisable(false)
+            .Options(ComboboxOptions().Tooltip("Sets the applied Texture Filtering.").ComboMap(textureFilteringMap));
 
-    path.column = SECTION_COLUMN_2;
-    AddWidget(path, "Advanced Graphics Options", WIDGET_SEPARATOR_TEXT);
+        path.column = SECTION_COLUMN_2;
+        AddWidget(path, "Advanced Graphics Options", WIDGET_SEPARATOR_TEXT);
+
+    }
 
     // Controls
     path.sidebarName = "Controls";

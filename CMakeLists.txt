@@ -139,6 +139,12 @@ set(CMAKE_CXX_FLAGS_RELEASE "-O2 -DNDEBUG")
 set(CMAKE_OBJCXX_FLAGS_RELEASE "-O2 -DNDEBUG")
 endif()
 
+set(SOH_RELEASE_OPT_LEVEL "" CACHE STRING "Override the release optimization level (2 or 3)")
+if(SOH_RELEASE_OPT_LEVEL MATCHES "^[23]$")
+    set(CMAKE_C_FLAGS_RELEASE "-O${SOH_RELEASE_OPT_LEVEL} -DNDEBUG")
+    set(CMAKE_CXX_FLAGS_RELEASE "-O${SOH_RELEASE_OPT_LEVEL} -DNDEBUG")
+endif()
+
 # Enforce strict, deterministic IEEE-754 floating-point to match N64 (MIPS) semantics.
 # Never enable fast-math, and disable FMA contraction: the R4300 CPU and RSP have no
 # fused multiply-add, so contracting mul+add into an FMA produces extra precision.
