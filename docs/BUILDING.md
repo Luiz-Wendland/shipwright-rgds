@@ -1,6 +1,6 @@
 # Building
 
-The public branches contain the Shipwright baseline. Build its host tools to generate archives from your own game dump. The ARM64 BananaOS build and package are pending.
+GitHub Actions builds the BananaOS AArch64 executable. The host tools generate the separate asset archives from your game dump.
 
 ## Host tools on Linux
 
@@ -20,4 +20,10 @@ See the [supported ROM hashes](supportedHashes.json). The tools write game archi
 
 ## ARM64 target
 
-The BananaOS prototype uses a Cortex-A55 toolchain, OpenGL ES and the patched SDL2 runtime from BananaOS. Its launcher relies on the firmware's stacked panel support. The target executable and its locally generated archives are separate inputs to the package. Keep firmware and local game archives outside the repository.
+Run the [build-arm64 workflow](../.github/workflows/build-arm64.yml) on the branch you
+want to build. Download the `soh-bananaos-rgds-aarch64` artifact for the matching commit and
+verify it with `sha256sum -c SHA256SUMS` from the extracted artifact directory.
+
+The workflow uses Bootlin 2025.08-1 on an x86_64 runner, targets AArch64 with OpenGL ES,
+and links against the patched SDL2 and GLESv2 from BananaOS. See [Installation](installation.md)
+for the launcher and asset layout.

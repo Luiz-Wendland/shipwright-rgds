@@ -21,22 +21,16 @@ vertex-streaming and F3DVtx diagnostics changes. Device support is experimental.
 
 ## ARM64 ELF build
 
-`.github/workflows/build-arm64.yml` builds `soh.elf` on a public GitHub-hosted AArch64 runner
-from public package sources. It runs on pushes and pull requests against `main` and can also
-be started manually (`workflow_dispatch`). No ROM, OTR/O2R archive, save file, firmware image,
-firmware-provided EGL/GLES/SDL library, toolchain binary or credential is required or published.
+The [build-arm64 workflow](.github/workflows/build-arm64.yml) runs on an x86_64 GitHub-hosted
+runner and cross-compiles `soh.elf` with the SHA-256-pinned Bootlin 2025.08-1 AArch64 toolchain.
+It uses static third-party dependencies and links against BananaOS's patched SDL2 and GLESv2.
+The workflow runs for pushes and pull requests against `main` and supports manual runs on
+a selected branch or tag.
 
-The artifact `soh-bananaos-rgds-aarch64` contains:
-
-* `soh.elf` — AArch64 (little-endian, 64-bit) executable;
-* `SHA256SUMS` — checksum of that ELF;
-* `elf-info.txt` — `file` output used by the CI verification step.
-
-The workflow builds only the `soh` target; no ROM or OTR/O2R extraction is involved. At runtime
-the port expects the BananaOS system libraries (SDL2, EGL, GLESv2) and a legally extracted
-OTR/O2R set placed next to the executable. Optional runtime gates:
-`SOH_BANANA_PANELS=stack`, `SOH_BANANA_VBO_MODE` (`baseline`, `map`, `ring`, `ring-unsync`,
-`persistent`), `SOH_BANANA_DIAG=1`, `SOH_BANANA_PROFILE=2`.
+The `soh-bananaos-rgds-aarch64` artifact contains `soh.elf`, `SHA256SUMS`,
+`needed.txt` and `elf-info.txt`. The ELF uses `/lib/ld-linux-aarch64.so.1` and exactly seven
+BananaOS dynamic dependencies. The workflow builds the executable from public sources.
+Supply your own extracted game data when installing.
 
 ## Compatibility
 

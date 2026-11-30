@@ -110,6 +110,11 @@ jobs:
           readelf -h "$elf" | grep -E 'Class:|Data:|Machine:'
           readelf -h "$elf" | grep -q 'Machine:.*AArch64'
 
+          interpreter=$(readelf -lW "$elf" | sed -n 's/.*Requesting program interpreter: \(.*\)\]/\1/p')
+          test "$interpreter" = /lib/ld-linux-aarch64.so.1
+          printf 'Program interpreter: %s\n' "$interpreter" | tee -a elf-info.txt
+          readelf --version-info "$elf" | sed -n '/^Version needs section/,$p' >> elf-info.txt
+
           echo "==> DT_NEEDED of soh.elf:"
           readelf -d "$elf" | sed -n 's/.*(NEEDED).*\[\(.*\)\].*/\1/p' \
             | LC_ALL=C sort > needed.txt
