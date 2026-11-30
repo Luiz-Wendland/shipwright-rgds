@@ -98,6 +98,11 @@ chmod +x "$DIST_DIR/SoH.sh" "$DIST_DIR/soh/soh.elf"
 } > "$DIST_DIR/soh/gamecontrollerdb.txt.tmp"
 mv -f "$DIST_DIR/soh/gamecontrollerdb.txt.tmp" "$DIST_DIR/soh/gamecontrollerdb.txt"
 cp -f "$SCRIPT_DIR/shipofharkinian.default.json" "$DIST_DIR/soh/shipofharkinian.default.json"
+
+# Opt-in C-stick profile. These files are inert unless SOH_RGDS_ANALOG=1.
+cp -f "$SCRIPT_DIR/rgds-gamecontroller-analog.db" "$DIST_DIR/soh/gamecontrollerdb-analog.txt"
+cp -f "$SCRIPT_DIR/shipofharkinian.analog.default.json" "$DIST_DIR/soh/shipofharkinian.analog.default.json"
+
 cp -f "$ASSETS_DIR/oot.o2r" "$ASSETS_DIR/soh.o2r" "$DIST_DIR/soh/"
 
 echo "==> Packaged ARM64 port in $DIST_DIR"

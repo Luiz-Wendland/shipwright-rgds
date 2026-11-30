@@ -34,26 +34,35 @@ jobs:
       - name: Install build dependencies
         run: |
           sudo apt-get update
+          # Deliberately NOT installed: libzip-dev, libsdl2-net-dev, libogg-dev,
+          # libvorbis-dev, libopus-dev, libopusfile-dev, libtinyxml2-dev.
+          # Those would be found as shared host libraries and end up in
+          # DT_NEEDED (libzip.so.4 and libSDL2_net-2.0.so.0 do not exist on
+          # BananaOS). Static copies are built from public sources below.
           sudo apt-get install -y --no-install-recommends \
-            $(cat linux-build-deps/apt.txt) \
+            libusb-dev libusb-1.0-0-dev libsdl2-dev libpng-dev libglew-dev \
+            nlohmann-json3-dev libspdlog-dev ninja-build libespeak-ng-dev \
+            git cmake lsb-release \
             libgles2-mesa-dev libegl1-mesa-dev libegl1 \
             pkg-config python3
 
-      # Shipwright needs tinyxml2 >= 10 (CMake config), newer than Ubuntu 22.04.
-      - name: Install tinyxml2 10
-        run: sudo apt-get remove -y libtinyxml2-dev || true
-      - uses: ./.github/actions/install-tinyxml2
+      # Mirrors bananaos/build-deps-arm64.sh from the functional local port,
+      # but with public sources only: everything the device lacks is static.
+      - uses: ./.github/actions/install-bananaos-static-deps
 
-      # Ubuntu 22.04 ships SDL2_net without a CMake package config.
-      - uses: ./.github/actions/install-sdl2-net
-
-      - name: Configure (OpenGL ES, Release)
+      - name: Configure (OpenGL ES, Release, static third-party deps)
         run: |
           cmake --no-warn-unused-cli -S . -B build-arm64 -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE="$GITHUB_WORKSPACE/CMake/bananaos-rgds-ci.cmake" \
             -DCMAKE_BUILD_TYPE=Release \
             -DUSE_OPENGLES=1 \
             -DSOH_RELEASE_OPT_LEVEL=2 \
             -DSOH_DOWNLOAD_GAMECONTROLLER_DB=OFF \
+            -DCMAKE_FIND_ROOT_PATH_MODE_PROGRAM=NEVER \
+            -DCMAKE_FIND_ROOT_PATH_MODE_LIBRARY=ONLY \
+            -DCMAKE_FIND_ROOT_PATH_MODE_INCLUDE=ONLY \
+            -DCMAKE_FIND_ROOT_PATH_MODE_PACKAGE=ONLY \
+            -DCMAKE_SKIP_RPATH=ON \
             -DCMAKE_POLICY_VERSION_MINIMUM=3.5
 
       - name: Build soh.elf
@@ -66,6 +75,24 @@ jobs:
           file build-arm64/soh/soh.elf | grep -Eq 'ELF 64-bit.*(ARM aarch64|AArch64)'
           readelf -h build-arm64/soh/soh.elf | grep -E 'Class:|Data:|Machine:'
           readelf -h build-arm64/soh/soh.elf | grep -q 'Machine:.*AArch64'
+
+          echo "==> DT_NEEDED of soh.elf:"
+          readelf -d build-arm64/soh/soh.elf | grep NEEDED | tee needed.txt
+
+          # Only SDL2 and GLES are provided by BananaOS. Everything else must
+          # have been linked statically from banana-static-deps.
+          forbidden='libzip\.so|libSDL2_net|libogg\.so|libvorbis|libopusfile|libz\.so|libbz2\.so'
+          if readelf -d build-arm64/soh/soh.elf | grep -E "NEEDED.*($forbidden)"; then
+            echo "ERROR: a host-only shared library leaked into soh.elf" >&2
+            exit 1
+          fi
+          if readelf -d build-arm64/soh/soh.elf | grep -qE 'RPATH|RUNPATH'; then
+            echo "ERROR: soh.elf must not carry an RPATH/RUNPATH" >&2
+            exit 1
+          fi
+          readelf -d build-arm64/soh/soh.elf | grep -q 'libSDL2-2.0.so.0'
+          readelf -d build-arm64/soh/soh.elf | grep -q 'libGLESv2.so.2'
+
           sha256sum build-arm64/soh/soh.elf | sed 's|build-arm64/soh/soh.elf|soh.elf|' | tee SHA256SUMS
 
       - name: Upload ELF artifact
@@ -76,5 +103,6 @@ jobs:
             build-arm64/soh/soh.elf
             SHA256SUMS
             elf-info.txt
+            needed.txt
           if-no-files-found: error
           retention-days: 30
