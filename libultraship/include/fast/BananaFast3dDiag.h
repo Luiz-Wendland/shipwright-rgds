@@ -67,6 +67,21 @@ inline unsigned VtxSampleEvery() {
 inline constexpr uint64_t kFnvBasis = 1469598103934665603ULL;
 inline constexpr uint64_t kFnvPrime = 1099511628211ULL;
 inline constexpr int kSubframeSlots = 8;
+inline constexpr int kMaxBatchSlots = 64;
+
+// Opt-in probe for the raw-vertex residency experiment. "probe" only counts
+// byte-exact reuse candidates; no GPU path is implemented here.
+enum class RawVtxMode { Off, Probe };
+inline RawVtxMode RawVtxGate() {
+    static const RawVtxMode mode = [] {
+        const char* value = std::getenv("SOH_BANANA_RAW_VTX");
+        if (value != nullptr && (std::strcmp(value, "probe") == 0 || std::strcmp(value, "1") == 0)) {
+            return RawVtxMode::Probe;
+        }
+        return RawVtxMode::Off;
+    }();
+    return mode;
+}
 
 inline uint64_t Mix(uint64_t hash, uint64_t value) {
     return (hash ^ value) * kFnvPrime;
@@ -100,6 +115,11 @@ struct SubframeStats {
     uint64_t vtxRawHash = kFnvBasis;
     uint64_t vtxMatrixHash = kFnvBasis;
     uint64_t vtxLightHash = kFnvBasis;
+
+    // Byte-exact per-batch comparison against subframe 0 of the same tick.
+    uint64_t batchExactVertices = 0;
+    uint64_t batchComparableVertices = 0;
+    uint64_t batchExactBytes = 0;
 };
 
 // All fields are written on the render thread only; no atomics needed.
@@ -136,10 +156,30 @@ struct State {
     uint64_t fenceSignaled = 0;
     uint64_t peakRunBytes = 0;
 
-    // F3DVtx transform instrumentation (opt-in, sampled clock only).
+    // F3DVtx transform instrumentation (opt-in, sampled clock only). Hash time
+    // is measured separately and excluded from vtxTransformMs.
     uint64_t vtxSpCalls = 0;
     uint64_t vtxTransformSamples = 0;
     double vtxTransformMs = 0.0;
+    double vtxHashMs = 0.0;
+
+    // Bounded per-batch raw keys for byte-exact comparison. Slot alignment is
+    // against subframe 0 of the current tick; HUD-only batches are conservative
+    // mismatches rather than false positives.
+    uint64_t vtxBatchHashes[kSubframeSlots][kMaxBatchSlots] = {};
+    uint64_t vtxBatchVertices[kSubframeSlots][kMaxBatchSlots] = {};
+    uint64_t vtxBatchMatrixHashes[kSubframeSlots][kMaxBatchSlots] = {};
+    uint64_t vtxBatchLightHashes[kSubframeSlots][kMaxBatchSlots] = {};
+    uint16_t vtxBatchCounts[kSubframeSlots] = {};
+    uint64_t vtxBatchOverflow = 0;
+    uint64_t lastBatchExactVertices[kSubframeSlots] = {};
+    uint64_t lastBatchComparableVertices[kSubframeSlots] = {};
+    uint64_t lastBatchExactBytes[kSubframeSlots] = {};
+
+    // SOH_BANANA_RAW_VTX=probe: residency candidates only, no GPU path.
+    uint64_t rawVtxProbeBatches = 0;
+    uint64_t rawVtxProbeVertices = 0;
+    uint64_t rawVtxProbeBytes = 0;
 
     SubframeStats subframes[kSubframeSlots];
     uint64_t subframeOverflow = 0;
@@ -215,20 +255,51 @@ inline void RecordPeakRunBytes(uint64_t bytes) {
 
 // Called once per GfxSpVertex batch with a cheap hash of the *raw* F3DVtx
 // bytes and of the effective matrix/light state. No large matrix is copied.
-inline void RecordVtxBatch(uint64_t vertices, uint64_t rawBytes, uint64_t rawHash, uint64_t matrixHash,
+inline bool RecordVtxBatch(uint64_t vertices, uint64_t rawBytes, uint64_t rawHash, uint64_t matrixHash,
                            uint64_t lightHash) {
     State& s = Store();
     const int idx = s.currentIndex;
-    if (idx >= 0 && idx < kSubframeSlots) {
-        SubframeStats& sf = s.subframes[idx];
-        sf.verticesLoaded += vertices;
-        sf.vtxRawBytes += rawBytes;
-        sf.vtxRawHash = Mix(Mix(sf.vtxRawHash, rawHash), vertices);
-        sf.vtxMatrixHash = Mix(sf.vtxMatrixHash, matrixHash);
-        sf.vtxLightHash = Mix(sf.vtxLightHash, lightHash);
-        s.vtxTickRawHashes[idx] = Mix(Mix(s.vtxTickRawHashes[idx], rawHash), vertices);
-        s.vtxTickVertices[idx] += vertices;
+    if (idx < 0 || idx >= kSubframeSlots) {
+        return false;
     }
+    SubframeStats& sf = s.subframes[idx];
+    sf.verticesLoaded += vertices;
+    sf.vtxRawBytes += rawBytes;
+    sf.vtxRawHash = Mix(Mix(sf.vtxRawHash, rawHash), vertices);
+    sf.vtxMatrixHash = Mix(sf.vtxMatrixHash, matrixHash);
+    sf.vtxLightHash = Mix(sf.vtxLightHash, lightHash);
+    s.vtxTickRawHashes[idx] = Mix(Mix(s.vtxTickRawHashes[idx], rawHash), vertices);
+    s.vtxTickVertices[idx] += vertices;
+
+    const uint16_t slot = s.vtxBatchCounts[idx];
+    if (slot >= kMaxBatchSlots) {
+        ++s.vtxBatchOverflow;
+        return false;
+    }
+    s.vtxBatchHashes[idx][slot] = rawHash;
+    s.vtxBatchVertices[idx][slot] = vertices;
+    s.vtxBatchMatrixHashes[idx][slot] = matrixHash;
+    s.vtxBatchLightHashes[idx][slot] = lightHash;
+    ++s.vtxBatchCounts[idx];
+
+    // Subframe 0 finishes before later subframes run. Compare by slot; a
+    // HUD-only batch in subframe 0 shifts alignment and stays a mismatch.
+    bool exact = false;
+    if (idx > 0 && slot < s.vtxBatchCounts[0]) {
+        exact = vertices != 0 && vertices == s.vtxBatchVertices[0][slot] && rawHash == s.vtxBatchHashes[0][slot] &&
+                matrixHash == s.vtxBatchMatrixHashes[0][slot] && lightHash == s.vtxBatchLightHashes[0][slot];
+        sf.batchComparableVertices += vertices;
+        if (exact) {
+            sf.batchExactVertices += vertices;
+            sf.batchExactBytes += rawBytes;
+            if (RawVtxGate() != RawVtxMode::Off) {
+                ++s.rawVtxProbeBatches;
+                s.rawVtxProbeVertices += vertices;
+                s.rawVtxProbeBytes += rawBytes;
+            }
+        }
+    }
+    return exact;
 }
 
 inline void RecordVtxDraw(uint64_t drawnVertices, uint64_t finalBytes) {
@@ -241,11 +312,12 @@ inline void RecordVtxDraw(uint64_t drawnVertices, uint64_t finalBytes) {
     }
 }
 
-inline void RecordVtxTransform(double ms, bool sampled) {
+inline void RecordVtxTransform(double transformMs, double hashMs, bool sampled) {
     State& s = Store();
     ++s.vtxSpCalls;
     if (sampled) {
-        s.vtxTransformMs += ms;
+        s.vtxTransformMs += transformMs;
+        s.vtxHashMs += hashMs;
         ++s.vtxTransformSamples;
     }
 }
@@ -268,6 +340,13 @@ inline void SetCurrentIndex(int index) {
             s.vtxTickRawHashes[i] = kFnvBasis;
             s.lastVtxTickVertices[i] = s.vtxTickVertices[i];
             s.vtxTickVertices[i] = 0;
+            s.lastBatchExactVertices[i] = s.subframes[i].batchExactVertices;
+            s.lastBatchComparableVertices[i] = s.subframes[i].batchComparableVertices;
+            s.lastBatchExactBytes[i] = s.subframes[i].batchExactBytes;
+            s.subframes[i].batchExactVertices = 0;
+            s.subframes[i].batchComparableVertices = 0;
+            s.subframes[i].batchExactBytes = 0;
+            s.vtxBatchCounts[i] = 0;
         }
         s.lastTickCount = s.previousIndex + 1 <= kSubframeSlots ? s.previousIndex + 1 : kSubframeSlots;
         s.tickCount = 0;
@@ -282,6 +361,8 @@ inline void SetCurrentIndex(int index) {
     }
 }
 
+// Called for every command in Interpreter::Run: the tick fingerprint covers
+// the integral command stream, not a 1/4 sample.
 inline void RecordCommand(uint32_t w0, uint32_t w1) {
     State& s = Store();
     const int idx = s.currentIndex;
@@ -412,7 +493,15 @@ inline State Consume() {
     live.vtxSpCalls = 0;
     live.vtxTransformSamples = 0;
     live.vtxTransformMs = 0.0;
-    for (int i = 0; i < kSubframeSlots; ++i) live.subframes[i] = SubframeStats{};
+    live.vtxHashMs = 0.0;
+    live.vtxBatchOverflow = 0;
+    live.rawVtxProbeBatches = 0;
+    live.rawVtxProbeVertices = 0;
+    live.rawVtxProbeBytes = 0;
+    for (int i = 0; i < kSubframeSlots; ++i) {
+        live.vtxBatchCounts[i] = 0;
+        live.subframes[i] = SubframeStats{};
+    }
     live.subframeOverflow = 0;
     return out;
 }
@@ -517,8 +606,9 @@ inline void ReportIfDue() {
     if (hused >= sizeof(hashes)) hashes[sizeof(hashes) - 1] = '\0';
 
     SPDLOG_INFO("Banana subframe repeat ({:.0f}ms window): per index [runs,cmd,draws,KiB,tri,fingerprint]{}; "
-                "last tick {} subframes hashes=[{}] identical={} (vertices/textures/states/uploads fingerprint; "
-                "use for replay_copy verdict); overflow {}",
+                "last tick {} subframes hashes=[{}] identical={} (integral command stream + compact draw "
+                "fingerprint: length, 32 strided VBO words, textures, states, shader; NOT byte-exact - see "
+                "F3DVtx equivalence); overflow {}",
                 intervalMs, subframes, s.lastTickCount, hashes, identical ? 1 : 0, s.subframeOverflow);
 
     SPDLOG_INFO("Banana VBO stream ({:.0f}ms window): {} draws, {:.1f} KiB, {} maps, {} subData, {} fallbacks, "
@@ -553,12 +643,14 @@ inline void ReportIfDue() {
     const double finalPerVertex = vtxDrawn ? static_cast<double>(vtxFinalBytes) / static_cast<double>(vtxDrawn) : 0.0;
     const double transformPerCall =
         s.vtxTransformSamples ? s.vtxTransformMs / static_cast<double>(s.vtxTransformSamples) : 0.0;
+    const double hashPerCall = s.vtxTransformSamples ? s.vtxHashMs / static_cast<double>(s.vtxTransformSamples) : 0.0;
     SPDLOG_INFO("Banana F3DVtx transform ({:.0f}ms window): {} loaded vs {} drawn vertices, raw {:.1f} KiB "
                 "({:.1f} B/vtx) -> VBO {:.1f} KiB ({:.1f} B/drawn vtx, expansion {:.2f}x); {} SpVertex batches, "
-                "transform {:.3f} ms/batch ({} sampled 1/{}); matrix/light states{}",
+                "transform {:.3f} ms/batch (hash excluded) + diag hash {:.3f} ms/batch ({} sampled 1/{}); "
+                "matrix/light states{}",
                 intervalMs, vtxLoaded, vtxDrawn, vtxRawBytes / 1024.0, rawPerVertex, vtxFinalBytes / 1024.0,
                 finalPerVertex, rawPerVertex > 0.0 ? finalPerVertex / rawPerVertex : 0.0, s.vtxSpCalls,
-                transformPerCall, s.vtxTransformSamples, VtxSampleEvery(), states);
+                transformPerCall, hashPerCall, s.vtxTransformSamples, VtxSampleEvery(), states);
 
     uint64_t reusedVertices = 0, comparableVertices = 0;
     char reuse[512];
@@ -585,11 +677,31 @@ inline void ReportIfDue() {
     }
     if (reuseUsed >= sizeof(reuse)) reuse[sizeof(reuse) - 1] = '\0';
     SPDLOG_INFO("Banana F3DVtx raw reuse (last tick): {:.1f}% of subframe vertices match index 0 "
-                "({} of {}), per index{}",
+                "({} of {}), per index{} (all-or-nothing aggregate: one differing vertex zeroes the subframe)",
                 comparableVertices ? 100.0 * static_cast<double>(reusedVertices) /
                                          static_cast<double>(comparableVertices)
                                    : 0.0,
                 reusedVertices, comparableVertices, reuse);
+
+    uint64_t batchExact = 0, batchComparable = 0, batchExactBytes = 0;
+    for (int i = 1; i < s.lastTickCount && i < kSubframeSlots; ++i) {
+        batchExact += s.lastBatchExactVertices[i];
+        batchComparable += s.lastBatchComparableVertices[i];
+        batchExactBytes += s.lastBatchExactBytes[i];
+    }
+    const double batchExactPct =
+        batchComparable ? 100.0 * static_cast<double>(batchExact) / static_cast<double>(batchComparable) : 0.0;
+    const double subframeExactPct =
+        comparableVertices
+            ? 100.0 * static_cast<double>(reusedVertices) / static_cast<double>(comparableVertices)
+            : 0.0;
+    SPDLOG_INFO("Banana F3DVtx equivalence (last tick): byte-exact per-batch {}/{} vertices ({:.1f}%, {:.1f} KiB "
+                "raw, {} slots overflow); whole-subframe exact {}/{} vertices ({:.1f}%); tick fingerprint "
+                "identical={} (compact, not byte-exact); raw_vtx_probe={} ({} vertices, {:.1f} KiB, GPU path absent)",
+                batchExact, batchComparable, batchExactPct, static_cast<double>(batchExactBytes) / 1024.0,
+                s.vtxBatchOverflow, reusedVertices, comparableVertices, subframeExactPct, identical ? 1 : 0,
+                RawVtxGate() == RawVtxMode::Probe ? 1 : 0, s.rawVtxProbeVertices,
+                static_cast<double>(s.rawVtxProbeBytes) / 1024.0);
 }
 
 } // namespace BananaFast3dDiag

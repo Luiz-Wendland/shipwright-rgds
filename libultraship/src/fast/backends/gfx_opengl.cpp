@@ -1111,16 +1111,22 @@ void GfxRenderingAPIOGL::DrawTriangles(float buf_vbo[], size_t buf_vbo_len, size
             phases.drawMs = Milli(t4 - t3).count();
             Diag::AddClockReads(extraStamps + 5);
 
-            // Compact fingerprint over vertex bytes, textures, states and
-            // shader; sampled 1/N so three subframes can be compared cheaply.
+            // Compact fingerprint: up to 32 words spread over the whole VBO plus
+            // the last word and the exact word count. Draws are sampled 1/N by
+            // the phase clock; the 32-word stride keeps the log one line while
+            // making middle-of-buffer differences visible.
             uint64_t fp = Diag::kFnvBasis;
             fp = Diag::Mix(fp, static_cast<uint64_t>(buf_vbo_len));
             fp = Diag::Mix(fp, static_cast<uint64_t>(buf_vbo_num_tris));
             const uint32_t* words = reinterpret_cast<const uint32_t*>(buf_vbo);
-            const size_t head = buf_vbo_len < 8 ? buf_vbo_len : 8;
-            for (size_t i = 0; i < head; ++i) fp = Diag::Mix(fp, words[i]);
-            if (buf_vbo_len > 8) {
-                for (size_t i = buf_vbo_len - 8; i < buf_vbo_len; ++i) fp = Diag::Mix(fp, words[i]);
+            constexpr size_t kFingerprintWords = 32;
+            const size_t sampleCount = buf_vbo_len < kFingerprintWords ? buf_vbo_len : kFingerprintWords;
+            if (sampleCount > 0) {
+                const size_t step = buf_vbo_len / sampleCount;
+                for (size_t i = 0; i < sampleCount; ++i) {
+                    fp = Diag::Mix(fp, static_cast<uint64_t>(words[i * step]));
+                }
+                fp = Diag::Mix(fp, static_cast<uint64_t>(words[buf_vbo_len - 1]));
             }
             fp = Diag::Mix(fp, static_cast<uint64_t>(mCurrentTextureIds[0]));
             fp = Diag::Mix(fp, static_cast<uint64_t>(mCurrentTextureIds[1]));
