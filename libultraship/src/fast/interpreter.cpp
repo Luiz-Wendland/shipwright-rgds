@@ -170,10 +170,12 @@ struct Fast3dDetailSample {
     uint8_t currentOpcode = 0xFF;
     uint32_t eventCount = 0;
     uint32_t overflowEvents = 0;
+    uint32_t skippedHudEvents = 0;
     struct ShadowEvent {
         uint8_t opcode;
         uint32_t triangles;
         uint32_t floatsPerVertex;
+        int32_t fbId;
     };
     std::array<ShadowEvent, 128> shadowEvents{};
 };
@@ -194,23 +196,29 @@ void Interpreter::Flush() {
         ++sFast3dDetailSample.flushCalls;
     }
     if (mBufVboLen > 0) {
-        if (sFast3dDetailSample.shadowActive) {
-            if (sFast3dDetailSample.eventCount < sFast3dDetailSample.shadowEvents.size()) {
-                auto& event = sFast3dDetailSample.shadowEvents[sFast3dDetailSample.eventCount++];
-                event.opcode = sFast3dDetailSample.currentOpcode;
-                event.triangles = static_cast<uint32_t>(mBufVboNumTris);
-                event.floatsPerVertex =
-                    mBufVboNumTris == 0 ? 0 : static_cast<uint32_t>(mBufVboLen / (mBufVboNumTris * 3));
-            } else {
-                ++sFast3dDetailSample.overflowEvents;
-            }
-        }
         // Interpolated draws share one lower-panel HUD texture per simulation update.
         // Continue interpreting its commands so state for the main framebuffer stays consistent.
         const bool cachedHud = mSecondaryFrameBufferId >= 0 && mFbActive &&
                                mActiveFrameBuffer != mFrameBuffers.end() &&
                                mActiveFrameBuffer->first == mSecondaryFrameBufferId && mInterpolationIndex > 0;
+        if (sFast3dDetailSample.shadowActive && cachedHud) {
+            ++sFast3dDetailSample.skippedHudEvents;
+        }
         if (!cachedHud) {
+            // Shadow events describe draws that actually reached the backend,
+            // with the target framebuffer recorded for HUD/gameplay separation.
+            if (sFast3dDetailSample.shadowActive) {
+                if (sFast3dDetailSample.eventCount < sFast3dDetailSample.shadowEvents.size()) {
+                    auto& event = sFast3dDetailSample.shadowEvents[sFast3dDetailSample.eventCount++];
+                    event.opcode = sFast3dDetailSample.currentOpcode;
+                    event.triangles = static_cast<uint32_t>(mBufVboNumTris);
+                    event.floatsPerVertex =
+                        mBufVboNumTris == 0 ? 0 : static_cast<uint32_t>(mBufVboLen / (mBufVboNumTris * 3));
+                    event.fbId = mActiveFrameBuffer != mFrameBuffers.end() ? mActiveFrameBuffer->first : -1;
+                } else {
+                    ++sFast3dDetailSample.overflowEvents;
+                }
+            }
             mRapi->SetCurrentPrimDepth((float)mRdp->prim_depth / N64_PRIM_DEPTH_MAX);
             const auto drawStart = sFast3dDetailSample.active ? std::chrono::steady_clock::now()
                                                                : std::chrono::steady_clock::time_point{};
@@ -1667,13 +1675,14 @@ void Interpreter::AdjustWidthHeightForScale(uint32_t& width, uint32_t& height, u
 }
 
 void Interpreter::GfxSpVertex(size_t n_vertices, size_t dest_index, const F3DVtx* vertices) {
+    using DiagClock = BananaFast3dDiag::Clock;
     const bool vtxDiag = BananaFast3dDiag::Enabled();
     const bool vtxSampled = vtxDiag && ((++sVtxDiagBatchCounter % BananaFast3dDiag::VtxSampleEvery()) == 0);
-    const auto vtxStart = vtxSampled ? BananaFast3dDiag::Clock::now() : BananaFast3dDiag::Clock::time_point{};
+    const auto vtxHashStart = vtxSampled ? DiagClock::now() : DiagClock::time_point{};
 
     // Effective matrix/light state: hash the bits in place, never copy the
     // matrix. geometry_mode + light coefficient counts identify the lighting
-    // configuration without touching vertex output.
+    // configuration. Diagnostic hashing is timed separately from the transform.
     uint64_t vtxMatrixHash = BananaFast3dDiag::kFnvBasis;
     uint64_t vtxLightHash = BananaFast3dDiag::kFnvBasis;
     if (vtxDiag) {
@@ -1700,9 +1709,11 @@ void Interpreter::GfxSpVertex(size_t n_vertices, size_t dest_index, const F3DVtx
         }
     }
 
-    // Raw F3DVtx bytes are 16 per vertex. The FNV hash is aggregated per
-    // subframe index (and per tick) so identical subframes can be compared.
-    const auto recordVtxBatch = [&](size_t loaded) {
+    const auto vtxTransformStart = vtxSampled ? DiagClock::now() : DiagClock::time_point{};
+
+    // Raw F3DVtx bytes are 16 per vertex. Every word is hashed; raw hashing is
+    // timed with the matrix/light hashes above, never with the transform loop.
+    const auto recordVtxBatch = [&](size_t loaded, DiagClock::time_point transformEnd) {
         if (!vtxDiag) return;
         uint64_t rawHash = BananaFast3dDiag::kFnvBasis;
         const uint32_t* words = reinterpret_cast<const uint32_t*>(vertices);
@@ -1713,8 +1724,10 @@ void Interpreter::GfxSpVertex(size_t n_vertices, size_t dest_index, const F3DVtx
         BananaFast3dDiag::RecordVtxBatch(static_cast<uint64_t>(loaded),
                                          static_cast<uint64_t>(loaded) * sizeof(F3DVtx), rawHash, vtxMatrixHash,
                                          vtxLightHash);
+        const auto hashEnd = vtxSampled ? DiagClock::now() : DiagClock::time_point{};
         BananaFast3dDiag::RecordVtxTransform(
-            vtxSampled ? BananaFast3dDiag::Milli(BananaFast3dDiag::Clock::now() - vtxStart).count() : 0.0, vtxSampled);
+            vtxSampled ? BananaFast3dDiag::Milli(transformEnd - vtxTransformStart).count() : 0.0,
+            vtxSampled ? BananaFast3dDiag::Milli(hashEnd - vtxHashStart).count() : 0.0, vtxSampled);
     };
 
     // The active framebuffer and dimensions are constant for this vertex batch.
@@ -1733,7 +1746,7 @@ void Interpreter::GfxSpVertex(size_t n_vertices, size_t dest_index, const F3DVtx
         struct LoadedVertex* d = &mRsp->loaded_vertices[dest_index];
 
         if (v == nullptr) {
-            recordVtxBatch(i);
+            recordVtxBatch(i, vtxSampled ? DiagClock::now() : DiagClock::time_point{});
             return;
         }
 
@@ -1915,7 +1928,7 @@ void Interpreter::GfxSpVertex(size_t n_vertices, size_t dest_index, const F3DVtx
             d->color.a = v->cn[3];
         }
     }
-    recordVtxBatch(n_vertices);
+    recordVtxBatch(n_vertices, vtxSampled ? DiagClock::now() : DiagClock::time_point{});
 }
 
 void Interpreter::GfxSpModifyVertex(uint16_t vtx_idx, uint8_t where, uint32_t val) {
@@ -5326,6 +5339,7 @@ void Interpreter::Run(Gfx* commands, const std::unordered_map<Mtx*, MtxF>& mtx_r
         sFast3dDetailSample.currentOpcode = 0xFF;
         sFast3dDetailSample.eventCount = 0;
         sFast3dDetailSample.overflowEvents = 0;
+        sFast3dDetailSample.skippedHudEvents = 0;
     }
     const DisplayListInterpreterScope executing(this);
     SpReset();
@@ -5352,12 +5366,9 @@ void Interpreter::Run(Gfx* commands, const std::unordered_map<Mtx*, MtxF>& mtx_r
         }
         auto cmd = g_exec_stack.cmd_stack.top();
         if (gfxDiag) {
-            // Sampled 1/4: identical command streams yield identical hashes,
-            // so the three subframes of one tick remain comparable.
+            // Integral command stream: every command feeds the tick fingerprint.
             ++diagCommands;
-            if ((diagCommands % 4) == 0) {
-                BananaFast3dDiag::RecordCommand(cmd->words.w0, cmd->words.w1);
-            }
+            BananaFast3dDiag::RecordCommand(cmd->words.w0, cmd->words.w1);
         }
         if (shadowCapture) {
             sFast3dDetailSample.currentOpcode = static_cast<uint8_t>(cmd->words.w0 >> 24);
@@ -5447,15 +5458,16 @@ void Interpreter::Run(Gfx* commands, const std::unordered_map<Mtx*, MtxF>& mtx_r
         char sequence[4096];
         size_t used = static_cast<size_t>(std::snprintf(
             sequence, sizeof(sequence),
-            "Banana replay-shadow tick_valid=%u tick_key=%u:%u subframe=%u/%u matrix=%s batches=[",
+            "Banana replay-shadow tick_valid=%u tick_key=%u:%u subframe=%u/%u matrix=%s hud_skipped=%u batches=[",
             sFast3dDetailSample.tickValid ? 1U : 0U, sFast3dDetailSample.scene, sFast3dDetailSample.gameplayTick,
             sFast3dDetailSample.subframe, sFast3dDetailSample.subframeCount,
-            sFast3dDetailSample.interpolated ? "interpolated" : "original"));
+            sFast3dDetailSample.interpolated ? "interpolated" : "original",
+            sFast3dDetailSample.skippedHudEvents));
         for (uint32_t i = 0; i < sFast3dDetailSample.eventCount && used < sizeof(sequence); ++i) {
             const auto& event = sFast3dDetailSample.shadowEvents[i];
-            const int written = std::snprintf(sequence + used, sizeof(sequence) - used, "%s%u:0x%02x:%u:%u",
+            const int written = std::snprintf(sequence + used, sizeof(sequence) - used, "%s%u:0x%02x:%u:%u:%d",
                                                i == 0 ? "" : ",", i, event.opcode, event.triangles,
-                                               event.floatsPerVertex);
+                                               event.floatsPerVertex, event.fbId);
             if (written < 0 || static_cast<size_t>(written) >= sizeof(sequence) - used) {
                 used = sizeof(sequence);
                 break;
