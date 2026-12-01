@@ -185,7 +185,9 @@ struct Fast3dDetailSample {
 static thread_local Fast3dDetailSample sFast3dDetailSample;
 
 struct GameplayTraceSample {
-    static constexpr size_t MaxOpcodes = 4096;
+    static constexpr size_t MaxOpcodes = 1024;
+    static constexpr size_t MaxRuns = 120;
+    static constexpr size_t MaxBytes = 1024 * 1024;
     struct Opcode {
         uint8_t value;
         uint16_t depth;
@@ -193,11 +195,20 @@ struct GameplayTraceSample {
     std::array<Opcode, MaxOpcodes> opcodes{};
     size_t opcodeCount = 0;
     uint64_t overflow = 0;
+    size_t runCount = 0;
+    size_t totalBytes = 0;
     uint64_t draws = 0;
     uint64_t triangles = 0;
     uint64_t vertices = 0;
     uint64_t vertexBytes = 0;
     double drawWallMs = 0.0;
+    double runWallMs = 0.0;
+    double interpreterWallMs = 0.0;
+    double flushWallMs = 0.0;
+    double hudSkippedWallMs = 0.0;
+    uint64_t hudDraws = 0;
+    uint64_t hudTriangles = 0;
+    uint64_t hudVertexBytes = 0;
 };
 static thread_local GameplayTraceSample sGameplayTrace;
 static thread_local bool sGameplayTraceEnabled = false;
@@ -213,6 +224,8 @@ void GfxSetInstance(std::shared_ptr<Interpreter> gfx) {
 static constexpr float N64_PRIM_DEPTH_MAX = 32767.0f;
 
 void Interpreter::Flush() {
+    const auto flushStart = sGameplayTraceEnabled ? std::chrono::steady_clock::now()
+                                                  : std::chrono::steady_clock::time_point{};
     if (sFast3dDetailSample.active) {
         ++sFast3dDetailSample.flushCalls;
     }
@@ -222,6 +235,13 @@ void Interpreter::Flush() {
         const bool cachedHud = mSecondaryFrameBufferId >= 0 && mFbActive &&
                                mActiveFrameBuffer != mFrameBuffers.end() &&
                                mActiveFrameBuffer->first == mSecondaryFrameBufferId && mInterpolationIndex > 0;
+        if (sGameplayTraceEnabled && cachedHud) {
+            ++sGameplayTrace.hudDraws;
+            sGameplayTrace.hudTriangles += static_cast<uint64_t>(mBufVboNumTris);
+            sGameplayTrace.hudVertexBytes += static_cast<uint64_t>(mBufVboLen) * sizeof(float);
+            sGameplayTrace.hudSkippedWallMs +=
+                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - flushStart).count();
+        }
         if (sFast3dDetailSample.shadowActive && cachedHud) {
             ++sFast3dDetailSample.skippedHudEvents;
         }
@@ -267,6 +287,10 @@ void Interpreter::Flush() {
         }
         mBufVboLen = 0;
         mBufVboNumTris = 0;
+    }
+    if (sGameplayTraceEnabled) {
+        sGameplayTrace.flushWallMs +=
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - flushStart).count();
     }
 }
 
@@ -5341,10 +5365,16 @@ void Interpreter::RunGuiOnly() {
 void Interpreter::Run(Gfx* commands, const std::unordered_map<Mtx*, MtxF>& mtx_replacements) {
     static const bool gameplayTrace = [] {
         const char* setting = std::getenv("SOH_BANANA_GAMEPLAY_TRACE");
-        return setting != nullptr && std::strcmp(setting, "1") == 0;
+        return setting != nullptr && std::strcmp(setting, "1") == 0 &&
+               std::getenv("SOH_BANANA_REPLAY_SHADOW") == nullptr;
     }();
+    const bool traceRunCandidate =
+        gameplayTrace && sGameplayTrace.runCount < GameplayTraceSample::MaxRuns &&
+        sGameplayTrace.totalBytes + sizeof(GameplayTraceSample::Opcode) <= GameplayTraceSample::MaxBytes;
     static uint64_t runIndex = 0;
-    const uint64_t currentRunIndex = runIndex++;
+    const uint64_t currentRunIndex = traceRunCandidate ? runIndex++ : 0;
+    using TraceClock = std::chrono::steady_clock;
+    const auto runStart = traceRunCandidate ? TraceClock::now() : TraceClock::time_point{};
     static const bool detailProfile = [] {
         const char* setting = std::getenv("SOH_BANANA_PROFILE");
         return setting != nullptr && std::strcmp(setting, "2") == 0;
@@ -5378,9 +5408,31 @@ void Interpreter::Run(Gfx* commands, const std::unordered_map<Mtx*, MtxF>& mtx_r
         sFast3dDetailSample.skippedHudEvents = 0;
     }
     const DisplayListInterpreterScope executing(this);
-    sGameplayTraceEnabled = gameplayTrace;
-    if (gameplayTrace) {
-        sGameplayTrace = GameplayTraceSample{};
+    sGameplayTraceEnabled = traceRunCandidate;
+    const bool traceThisRun = sGameplayTraceEnabled;
+    if (traceThisRun) {
+        ++sGameplayTrace.runCount;
+        sGameplayTrace.opcodeCount = 0;
+        sGameplayTrace.overflow = 0;
+        sGameplayTrace.draws = 0;
+        sGameplayTrace.triangles = 0;
+        sGameplayTrace.vertices = 0;
+        sGameplayTrace.vertexBytes = 0;
+        sGameplayTrace.drawWallMs = 0.0;
+        sGameplayTrace.flushWallMs = 0.0;
+        sGameplayTrace.hudSkippedWallMs = 0.0;
+        sGameplayTrace.hudDraws = 0;
+        sGameplayTrace.hudTriangles = 0;
+        sGameplayTrace.hudVertexBytes = 0;
+    }
+    uint32_t effectiveWidth = mGfxCurrentWindowDimensions.width;
+    uint32_t effectiveHeight = mGfxCurrentWindowDimensions.height;
+    if (mRendersToFb && mFbActive && mActiveFrameBuffer != mFrameBuffers.end()) {
+        effectiveWidth = mActiveFrameBuffer->second.applied_width;
+        effectiveHeight = mActiveFrameBuffer->second.applied_height;
+    } else if (mRendersToFb) {
+        effectiveWidth = mCurDimensions.width;
+        effectiveHeight = mCurDimensions.height;
     }
     SpReset();
 
@@ -5413,13 +5465,15 @@ void Interpreter::Run(Gfx* commands, const std::unordered_map<Mtx*, MtxF>& mtx_r
         if (shadowCapture) {
             sFast3dDetailSample.currentOpcode = static_cast<uint8_t>(cmd->words.w0 >> 24);
         }
-        if (gameplayTrace) {
-            if (sGameplayTrace.opcodeCount < sGameplayTrace.opcodes.size()) {
+        if (traceThisRun) {
+            if (sGameplayTrace.opcodeCount < sGameplayTrace.opcodes.size() &&
+                sGameplayTrace.totalBytes + sizeof(GameplayTraceSample::Opcode) <= GameplayTraceSample::MaxBytes) {
                 sGameplayTrace.opcodes.at(sGameplayTrace.opcodeCount++) = {
                     static_cast<uint8_t>(cmd->words.w0 >> 24),
                     static_cast<uint16_t>(
                         std::min<size_t>(g_exec_stack.cmd_stack.size() - 1, std::numeric_limits<uint16_t>::max()))
                 };
+                sGameplayTrace.totalBytes += sizeof(GameplayTraceSample::Opcode);
             } else {
                 ++sGameplayTrace.overflow;
             }
@@ -5533,16 +5587,27 @@ void Interpreter::Run(Gfx* commands, const std::unordered_map<Mtx*, MtxF>& mtx_r
         }
         SPDLOG_INFO("{}", sequence);
     }
-    if (gameplayTrace) {
+    if (traceThisRun) {
+        const double runWall =
+            std::chrono::duration<double, std::milli>(TraceClock::now() - runStart).count();
+        sGameplayTrace.runWallMs = runWall;
+        sGameplayTrace.interpreterWallMs =
+            std::max(0.0, runWall - sGameplayTrace.drawWallMs - sGameplayTrace.hudSkippedWallMs);
         char sequence[16384];
         size_t used = static_cast<size_t>(
             std::snprintf(sequence, sizeof(sequence),
                           "Banana gameplay-trace diagnostic run=%" PRIu64 " subframe=%d dimensions=%ux%u draws=%" PRIu64
                           " triangles=%" PRIu64 " vertices=%" PRIu64 " vertex_bytes=%" PRIu64
-                          " draw_wall_ms=%.3f opcodes=[",
-                          currentRunIndex, mInterpolationIndex, mCurDimensions.width, mCurDimensions.height,
+                          " run_wall_ms=%.3f draw_wall_ms=%.3f interpreter_residual_ms=%.3f flush_inclusive_wall_ms=%.3f "
+                          "hud_draws=%" PRIu64
+                          " hud_triangles=%" PRIu64 " hud_vertex_bytes=%" PRIu64 " hud_discard_wall_ms=%.3f "
+                          "opcodes=[",
+                          currentRunIndex, mInterpolationIndex, effectiveWidth, effectiveHeight,
                           sGameplayTrace.draws, sGameplayTrace.triangles, sGameplayTrace.vertices,
-                          sGameplayTrace.vertexBytes, sGameplayTrace.drawWallMs));
+                          sGameplayTrace.vertexBytes, sGameplayTrace.runWallMs, sGameplayTrace.drawWallMs,
+                          sGameplayTrace.interpreterWallMs,
+                          sGameplayTrace.flushWallMs, sGameplayTrace.hudDraws, sGameplayTrace.hudTriangles,
+                          sGameplayTrace.hudVertexBytes, sGameplayTrace.hudSkippedWallMs));
         for (size_t i = 0; i < sGameplayTrace.opcodeCount && used < sizeof(sequence); ++i) {
             const auto& opcode = sGameplayTrace.opcodes.at(i);
             const int written =
@@ -5559,7 +5624,10 @@ void Interpreter::Run(Gfx* commands, const std::unordered_map<Mtx*, MtxF>& mtx_r
         } else {
             sequence[sizeof(sequence) - 1] = '\0';
         }
-        SPDLOG_INFO("{}", sequence);
+        if (sGameplayTrace.totalBytes + used <= GameplayTraceSample::MaxBytes) {
+            sGameplayTrace.totalBytes += used;
+            SPDLOG_INFO("{}", sequence);
+        }
     }
     sGameplayTraceEnabled = false;
 }
