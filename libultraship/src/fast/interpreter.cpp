@@ -3,8 +3,11 @@
 #include <cstdlib>
 #include <cstring>
 #include <chrono>
+#include <algorithm>
 #include <array>
 #include <cstdio>
+#include <limits>
+#include <inttypes.h>
 
 #include <math.h>
 #include <stdint.h>
@@ -180,6 +183,24 @@ struct Fast3dDetailSample {
     std::array<ShadowEvent, 128> shadowEvents{};
 };
 static thread_local Fast3dDetailSample sFast3dDetailSample;
+
+struct GameplayTraceSample {
+    static constexpr size_t MaxOpcodes = 4096;
+    struct Opcode {
+        uint8_t value;
+        uint16_t depth;
+    };
+    std::array<Opcode, MaxOpcodes> opcodes{};
+    size_t opcodeCount = 0;
+    uint64_t overflow = 0;
+    uint64_t draws = 0;
+    uint64_t triangles = 0;
+    uint64_t vertices = 0;
+    uint64_t vertexBytes = 0;
+    double drawWallMs = 0.0;
+};
+static thread_local GameplayTraceSample sGameplayTrace;
+static thread_local bool sGameplayTraceEnabled = false;
 // F3DVtx transform instrumentation cadence (opt-in; zero clocks when off).
 static thread_local uint64_t sVtxDiagBatchCounter = 0;
 
@@ -220,9 +241,18 @@ void Interpreter::Flush() {
                 }
             }
             mRapi->SetCurrentPrimDepth((float)mRdp->prim_depth / N64_PRIM_DEPTH_MAX);
-            const auto drawStart = sFast3dDetailSample.active ? std::chrono::steady_clock::now()
-                                                               : std::chrono::steady_clock::time_point{};
+            const auto drawStart = (sFast3dDetailSample.active || sGameplayTraceEnabled)
+                                       ? std::chrono::steady_clock::now()
+                                       : std::chrono::steady_clock::time_point{};
             mRapi->DrawTriangles(mBufVbo, mBufVboLen, mBufVboNumTris);
+            if (sGameplayTraceEnabled) {
+                ++sGameplayTrace.draws;
+                sGameplayTrace.triangles += static_cast<uint64_t>(mBufVboNumTris);
+                sGameplayTrace.vertices += static_cast<uint64_t>(mBufVboNumTris) * 3u;
+                sGameplayTrace.vertexBytes += static_cast<uint64_t>(mBufVboLen) * sizeof(float);
+                sGameplayTrace.drawWallMs +=
+                    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - drawStart).count();
+            }
             if (BananaFast3dDiag::Enabled()) {
                 // Final VBO volume for the batch: triangles*3 vertices and the
                 // actual float count emitted (stride already included).
@@ -5309,6 +5339,12 @@ void Interpreter::RunGuiOnly() {
 }
 
 void Interpreter::Run(Gfx* commands, const std::unordered_map<Mtx*, MtxF>& mtx_replacements) {
+    static const bool gameplayTrace = [] {
+        const char* setting = std::getenv("SOH_BANANA_GAMEPLAY_TRACE");
+        return setting != nullptr && std::strcmp(setting, "1") == 0;
+    }();
+    static uint64_t runIndex = 0;
+    const uint64_t currentRunIndex = runIndex++;
     static const bool detailProfile = [] {
         const char* setting = std::getenv("SOH_BANANA_PROFILE");
         return setting != nullptr && std::strcmp(setting, "2") == 0;
@@ -5342,6 +5378,10 @@ void Interpreter::Run(Gfx* commands, const std::unordered_map<Mtx*, MtxF>& mtx_r
         sFast3dDetailSample.skippedHudEvents = 0;
     }
     const DisplayListInterpreterScope executing(this);
+    sGameplayTraceEnabled = gameplayTrace;
+    if (gameplayTrace) {
+        sGameplayTrace = GameplayTraceSample{};
+    }
     SpReset();
 
     mGetPixelDepthPending.clear();
@@ -5372,6 +5412,17 @@ void Interpreter::Run(Gfx* commands, const std::unordered_map<Mtx*, MtxF>& mtx_r
         }
         if (shadowCapture) {
             sFast3dDetailSample.currentOpcode = static_cast<uint8_t>(cmd->words.w0 >> 24);
+        }
+        if (gameplayTrace) {
+            if (sGameplayTrace.opcodeCount < sGameplayTrace.opcodes.size()) {
+                sGameplayTrace.opcodes.at(sGameplayTrace.opcodeCount++) = {
+                    static_cast<uint8_t>(cmd->words.w0 >> 24),
+                    static_cast<uint16_t>(
+                        std::min<size_t>(g_exec_stack.cmd_stack.size() - 1, std::numeric_limits<uint16_t>::max()))
+                };
+            } else {
+                ++sGameplayTrace.overflow;
+            }
         }
 
         if (dbg->IsDebugging()) {
@@ -5482,6 +5533,35 @@ void Interpreter::Run(Gfx* commands, const std::unordered_map<Mtx*, MtxF>& mtx_r
         }
         SPDLOG_INFO("{}", sequence);
     }
+    if (gameplayTrace) {
+        char sequence[16384];
+        size_t used = static_cast<size_t>(
+            std::snprintf(sequence, sizeof(sequence),
+                          "Banana gameplay-trace diagnostic run=%" PRIu64 " subframe=%d dimensions=%ux%u draws=%" PRIu64
+                          " triangles=%" PRIu64 " vertices=%" PRIu64 " vertex_bytes=%" PRIu64
+                          " draw_wall_ms=%.3f opcodes=[",
+                          currentRunIndex, mInterpolationIndex, mCurDimensions.width, mCurDimensions.height,
+                          sGameplayTrace.draws, sGameplayTrace.triangles, sGameplayTrace.vertices,
+                          sGameplayTrace.vertexBytes, sGameplayTrace.drawWallMs));
+        for (size_t i = 0; i < sGameplayTrace.opcodeCount && used < sizeof(sequence); ++i) {
+            const auto& opcode = sGameplayTrace.opcodes.at(i);
+            const int written =
+                std::snprintf(sequence + used, sizeof(sequence) - used, "%s%02x:%u", i == 0 ? "" : ",", opcode.value,
+                              opcode.depth);
+            if (written < 0 || static_cast<size_t>(written) >= sizeof(sequence) - used) {
+                used = sizeof(sequence);
+                break;
+            }
+            used += static_cast<size_t>(written);
+        }
+        if (used < sizeof(sequence)) {
+            std::snprintf(sequence + used, sizeof(sequence) - used, "] overflow=%" PRIu64, sGameplayTrace.overflow);
+        } else {
+            sequence[sizeof(sequence) - 1] = '\0';
+        }
+        SPDLOG_INFO("{}", sequence);
+    }
+    sGameplayTraceEnabled = false;
 }
 
 void Interpreter::EndFrame() {
