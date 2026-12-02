@@ -1,6 +1,6 @@
 # Building
 
-The public branches contain the Shipwright baseline. Build its host tools to generate archives from your own game dump. The ARM64 BananaOS build and package are pending.
+The repository contains the Shipwright engine and experimental BananaOS port. Build host tools to generate archives from your own game dump. ARM64 CI produces an ELF artifact; a public installable package remains pending.
 
 ## Host tools on Linux
 
@@ -20,4 +20,4 @@ See the [supported ROM hashes](supportedHashes.json). The tools write game archi
 
 ## ARM64 target
 
-The BananaOS prototype uses a Cortex-A55 toolchain, OpenGL ES and the patched SDL2 runtime from BananaOS. Its launcher relies on the firmware's stacked panel support. The target executable and its locally generated archives are separate inputs to the package. Keep firmware and local game archives outside the repository.
+The `dev` workflow cross-compiles with pinned Bootlin AArch64 2025.08-1 on x86-64 Ubuntu, using release-derived BananaOS dependencies and checking the exact ELF dependency list. See [the workflow](../.github/workflows/build-arm64.yml). The port targets Cortex-A55, OpenGL ES and the patched SDL2 runtime from BananaOS. Its launcher relies on the firmware's stacked panel support. The target executable and its locally generated archives are separate inputs to the package. Keep firmware and local game archives outside the repository.
