@@ -13,18 +13,15 @@
 ## Development Status
 
 Shipwright RGDS targets BananaOS and a dedicated lower-screen interface for Ocarina of Time.
-This branch carries the BananaOS RG DS port source on top of the upstream engine baseline:
+The `dev` branch carries the BananaOS RG DS port source on top of the upstream engine baseline:
 `libultraship` is vendored (`da6daf1`) with the port's Fast3D, stacked-panel, telemetry,
-vertex-streaming and F3DVtx diagnostics changes. Device support is experimental.
+vertex-streaming and F3DVtx diagnostics changes. Device support is experimental. The opt-in Fast3D gameplay trace (`SOH_BANANA_GAMEPLAY_TRACE=1`) records bounded diagnostic metrics, not replayable game assets. The goal is 320x240 at 60 FPS with normal game speed; this is not a verified result.
 
 <!-- Add paired RG DS hardware captures after a build can be cited. -->
 
 ## ARM64 ELF build
 
-`.github/workflows/build-arm64.yml` builds `soh.elf` on a public GitHub-hosted AArch64 runner
-from public package sources. It runs on pushes and pull requests against `main` and can also
-be started manually (`workflow_dispatch`). No ROM, OTR/O2R archive, save file, firmware image,
-firmware-provided EGL/GLES/SDL library, toolchain binary or credential is required or published.
+On `dev`, `.github/workflows/build-arm64.yml` cross-compiles `soh.elf` on an x86-64 Ubuntu runner using pinned Bootlin AArch64 2025.08-1 and release-derived BananaOS dependencies. It verifies the ELF architecture and exact dynamic dependencies. The workflow targets pushes and pull requests against `main` and supports manual dispatch. ROMs, game archives and saves are not build inputs or published artifacts. The older `main` baseline uses a native AArch64 runner; see the workflow on the branch being built.
 
 The artifact `soh-bananaos-rgds-aarch64` contains:
 
